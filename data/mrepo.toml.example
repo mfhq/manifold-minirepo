@@ -6,7 +6,10 @@
 id = "example"
 # a short description of the repository, which clients can show
 summary = "Example applications and their runtimes"
-# the public URL of the repository; the media base URL of the catalogs is derived from it
+# who publishes the repository, which clients can show; publisher-email needs a publisher-name
+#publisher-name = "Example Software Inc."
+#publisher-email = "repo@example.org"
+# the public HTTPS URL of the repository; the media base URL of the catalogs is derived from it
 url = "https://example.org/manifold"
 # the key that signs the root index: a key name, a key file, or the fingerprint of a key in ssh-agent;
 # if $MREPO_SIGNING_KEY holds a private key, that key is used instead and signing-key can be omitted
