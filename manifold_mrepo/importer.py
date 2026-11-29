@@ -90,6 +90,11 @@ class _IncomingImage:
     def kind(self) -> str:
         return component_kind_name(self.manifest.get_kind())
 
+    @property
+    def base(self) -> Manifold.BaseInfo | None:
+        """The base of the image, as its manifest names it, or None for a core."""
+        return self.manifest.get_base()
+
     def describe(self) -> str:
         return '{} {}-{} ({})'.format(self.component_id, self.version, self.revision, self.architecture)
 
@@ -138,18 +143,16 @@ def _check_bases(session, incoming_images: list[_IncomingImage]) -> None:
     """
     in_bundle = {incoming.identity for incoming in incoming_images}
     for incoming in incoming_images:
-        manifest = incoming.manifest
-        base_kind = manifest.get_base_kind()
-        base_identity = manifest.get_base_identity()
-        if base_identity is None or base_kind in (Manifold.ComponentKind.CORE, Manifold.ComponentKind.PLATFORM):
+        base = incoming.base
+        if base is None or base.get_kind() in (Manifold.ComponentKind.CORE, Manifold.ComponentKind.PLATFORM):
             continue
-        if base_identity in in_bundle:
+        if base.get_identity() in in_bundle:
             continue
         provider = session.scalars(
             select(Image).where(
                 Image.channel == MAIN_CHANNEL,
                 Image.architecture == incoming.architecture,
-                Image.identity == base_identity,
+                Image.identity == base.get_identity(),
                 Image.removed_at.is_(None),
             )
         ).first()
@@ -157,9 +160,9 @@ def _check_bases(session, incoming_images: list[_IncomingImage]) -> None:
             raise MissingBase(
                 '{} builds on the {} {} {}, which is neither in the bundle nor in the repository'.format(
                     incoming.describe(),
-                    component_kind_name(base_kind),
-                    manifest.get_base_id(),
-                    manifest.get_base_version(),
+                    component_kind_name(base.get_kind()),
+                    base.get_id(),
+                    base.get_version(),
                 )
             )
 
@@ -359,8 +362,8 @@ def _import_bundle(repo: Repository, path: Path, keys: Manifold.TrustedKeys | No
                         revision=incoming.revision,
                         identity=incoming.identity,
                         content_hash=incoming.manifest.get_content_hash(),
-                        base_identity=incoming.manifest.get_base_identity(),
-                        base_content_hash=incoming.manifest.get_base_content_hash(),
+                        base_identity=incoming.base.get_identity() if incoming.base else None,
+                        base_content_hash=incoming.base.get_content_hash() if incoming.base else None,
                         bundle_id=incoming.component.bundle_id,
                         component_xml=incoming.component.element,
                         added_at=now,
