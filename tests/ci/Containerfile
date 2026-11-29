@@ -1,0 +1,12 @@
+# Copyright (C) 2026 Matthias Klumpp <matthias@tenstral.net>
+#
+# SPDX-License-Identifier: MPL-2.0
+#
+
+ARG BASE_IMAGE=docker.io/library/debian:testing
+FROM ${BASE_IMAGE}
+
+ARG MANIFOLD_REF=main
+
+COPY install-deps.sh /tmp/install-deps.sh
+RUN /tmp/install-deps.sh && rm /tmp/install-deps.sh

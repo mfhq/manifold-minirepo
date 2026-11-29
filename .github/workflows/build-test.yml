@@ -1,0 +1,54 @@
+name: Build & Test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Testsuite (Debian testing)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # libmanifold is built from its main branch, so we notice API changes early
+      - name: Prepare container
+        run: |
+          podman build \
+            --build-arg BASE_IMAGE=docker.io/library/debian:testing \
+            -t mrepo-ci \
+            -f tests/ci/Containerfile tests/ci
+
+      - name: Test
+        run: |
+          podman run --rm \
+            -v "$PWD:/src:Z" -w /src \
+            mrepo-ci tests/ci/run-tests.sh
+
+
+  lint:
+    name: Static Checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip isort black
+
+      - name: Check imports (isort)
+        run: |
+          python -m isort --check-only --diff .
+
+      - name: Check formatting (black)
+        run: |
+          python -m black --check --diff .
