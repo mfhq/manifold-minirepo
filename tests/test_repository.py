@@ -610,7 +610,9 @@ def test_omit_waits_for_published_prefix(env, https_dir):
     repo = env.repo()
     import_bundles(repo)
     publish(repo)
-    zck1, zck2 = sorted(env.public_dir.rglob('*.raw.zck'), key=lambda path: '_1-' not in path.name)
+    with repo.db.session() as session:
+        locations = {image.version: image.zck_location for image in session.query(Image)}
+    zck1, zck2 = env.public_dir / locations['1'], env.public_dir / locations['2']
     for zck in (zck1, zck2):
         shutil.copy(zck, https_dir.path / zck.name)
 
@@ -639,7 +641,7 @@ def test_pending_uploads_command(env, https_dir):
     # the links of an earlier run whose upload did not finish can stay
     uploads = env.dir / 'uploads'
     for _ in range(2):
-        result = CliRunner().invoke(cli, ['-c', str(config), 'list-external-pending', '--link-to', str(uploads)])
+        result = CliRunner().invoke(cli, ['-c', str(config), 'external-pending', '--link-to', str(uploads)])
         assert result.exit_code == 0, result.output
         assert len(list(uploads.iterdir())) == 1
 
@@ -648,7 +650,7 @@ def test_pending_uploads_command(env, https_dir):
     size = upload.stat().st_size
     upload.unlink()
     upload.write_bytes(b'partial')
-    result = CliRunner().invoke(cli, ['-c', str(config), 'list-external-pending', '--link-to', str(uploads)])
+    result = CliRunner().invoke(cli, ['-c', str(config), 'external-pending', '--link-to', str(uploads)])
     assert result.exit_code == 0, result.output
     assert upload.stat().st_size == size
 
@@ -717,21 +719,28 @@ def test_public_dir_checks(env):
         publish(repo)
 
 
-def test_unreadable_tree(env):
+def test_unreadable_tree(env, monkeypatch):
     env.bundle('core.manifold', [TestImage('org.example.Core')])
     repo = env.repo()
     import_bundles(repo)
     publish(repo)
     root = env.read_root_index()
 
-    # a directory that we can not read would be missing from the new tree, so nothing is published
+    # a directory that we can not read would be missing from the new tree, so nothing is published;
+    # we fail to list it ourselves, as root (like in CI containers) can read it whatever its mode is
     pool_dir = env.public_dir / 'pool' / 'org'
-    pool_dir.chmod(0)
-    try:
-        with pytest.raises(PermissionError):
-            publish(repo, force=True)
-    finally:
-        pool_dir.chmod(0o755)
+    scandir = os.scandir
+
+    def unreadable_scandir(path='.'):
+        # os.walk() passes paths as strings, shutil.rmtree() also passes file descriptors
+        if path == str(pool_dir):
+            raise PermissionError(13, 'Permission denied', str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, 'scandir', unreadable_scandir)
+    with pytest.raises(PermissionError):
+        publish(repo, force=True)
+    monkeypatch.undo()
     assert env.read_root_index() == root
     assert check_files(repo) == []
 
