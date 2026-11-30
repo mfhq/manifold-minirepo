@@ -37,7 +37,7 @@ from manifold_mrepo.layout import (
 )
 from manifold_mrepo.catalog import build_catalog
 from manifold_mrepo.bindings import GLib, Manifold
-from manifold_mrepo.external import check_external_images
+from manifold_mrepo.external import is_external, check_external_images
 from manifold_mrepo.versions import newest_first
 from manifold_mrepo.utils.files import write_file, link_or_copy, zstd_compress
 from manifold_mrepo.utils.sshsig import SignatureError, public_key_of_signature
@@ -155,25 +155,30 @@ class _TreeBuilder:
         """
         Link the zchunk files, manifests, icons and screenshots of images into the staging directory.
         The media directories keep the icons and screenshots of every version, so an older version
-        can become the newest again. The zchunk file is left out if the channel omits local images
-        and the image was found at its external URL.
+        can become the newest again. The zchunk file is left out if the image is at its external URL,
+        and either the channel omits local images or an earlier publication left it out already.
         """
         for image in images:
             self._link(image.manifest_location)
             for catalog_file in image.catalog_files:
                 self._link(catalog_file.location)
 
-            channel = self.config.channels.get(image.channel)
-            if channel is not None and channel.omit_local_images and image.external_url is not None:
+            channel = self.config.channels[image.channel]
+            local = self.repo.public_path(image.zck_location).exists()
+            # we only start to leave out the zchunk file of an image of the index, which we checked
+            # at its URL just now; a removed image keeps the file it still has
+            if is_external(channel, image) and (channel.omit_local_images and image.is_active or not local):
                 continue
-            if not self.repo.public_path(image.zck_location).exists():
-                if channel is not None and channel.omit_local_images:
-                    raise RepositoryError(
-                        'The image of {} is missing from the public tree, and was not found at its external URL'.format(
-                            image.describe()
-                        )
-                    )
-                raise RepositoryError('The image of {} is missing from the public tree'.format(image.describe()))
+            if not local and not image.is_active:
+                # nothing can bring it back, and only clients with an older index still look for it
+                log.warning(
+                    'The image of %s is neither in the public tree nor at a known external URL', image.describe()
+                )
+                continue
+            if not local:
+                raise RepositoryError(
+                    'The image of {} is neither in the public tree nor at its external URL'.format(image.describe())
+                )
             self._link(image.zck_location)
 
     def _build_catalog(self, channel: ChannelConfig, arch: str, newest: list[Image]) -> dict[str, bytes]:
@@ -300,10 +305,9 @@ def publish(repo: Repository, *, force: bool = False, recheck_external: bool = F
 
     with repo.db.session() as session:
         result.retired = apply_retention(repo, session, now)
+        check_external_images(repo, session, recheck=recheck_external)
         if not force and not _publish_needed(repo, session, now):
             return result
-
-        check_external_images(repo, session, recheck=recheck_external)
 
         signer = repo.signer()
         state = session.get(PublishState, PUBLISH_STATE_ID)

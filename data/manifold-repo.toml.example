@@ -42,5 +42,6 @@ verify-signatures = true
 # where clients look for images first, for example the release assets of a GitHub project;
 # they append "/" and the file name of the image, <verity-hash>.raw.zck
 #image-url-prefix = "https://github.com/example/images/releases/download/images"
-# leave the images that were found below image-url-prefix out of the public tree
+# leave the images that were found below image-url-prefix out of the public tree, so the
+# repository keeps no copy of them; this needs an image-url-prefix
 #omit-local-images = false

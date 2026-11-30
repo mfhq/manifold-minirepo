@@ -181,12 +181,26 @@ def pending_uploads(state: _CmdContext, link_to: Path | None):
     from manifold_mrepo.external import find_pending_uploads
     from manifold_mrepo.utils.files import link_or_copy
 
+    missing = False
     with repo.lock(), repo.db.session() as session:
         pending = _run(find_pending_uploads, repo, session)
         for upload in pending:
             click.echo('{}\t{}'.format(upload.image.zck_name, upload.url))
-            if link_to is not None:
-                link_or_copy(upload.path, link_to / upload.image.zck_name)
+            if not upload.path.exists():
+                # an earlier publication left it out, when it was found at a different image URL prefix
+                click.echo('{} is not in the public tree any more'.format(upload.image.zck_name), err=True)
+                missing = True
+                continue
+            if link_to is None:
+                continue
+            # the file may be there from an earlier run whose upload did not finish, but a copy to
+            # another filesystem may have been cut short
+            dest = link_to / upload.image.zck_name
+            if not dest.exists() or dest.stat().st_size != upload.image.zck_size:
+                dest.unlink(missing_ok=True)
+                link_or_copy(upload.path, dest)
+    if missing:
+        sys.exit(1)
 
 
 @cli.command('external-files')

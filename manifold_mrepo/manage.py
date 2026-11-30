@@ -13,6 +13,7 @@ from sqlalchemy import select
 from manifold_mrepo.db import Image, utcnow
 from manifold_mrepo.repo import Repository, RepositoryError
 from manifold_mrepo.bases import find_dependents
+from manifold_mrepo.external import is_external
 from manifold_mrepo.versions import newest_first
 from manifold_mrepo.utils.hashing import hash_file
 
@@ -74,7 +75,8 @@ def check_files(repo: Repository) -> list[str]:
             if image_path.exists():
                 if os.path.getsize(image_path) != image.zck_size:
                     problems.append('{}: {} has the wrong size'.format(name, image.zck_location))
-            elif image.external_url is None:
+            elif image.is_active and not is_external(repo.config.channels[image.channel], image):
+                # publish only warns about a removed image that is lost, as nothing can bring it back
                 problems.append('{}: {} is missing'.format(name, image.zck_location))
 
             manifest_path = repo.public_path(image.manifest_location)

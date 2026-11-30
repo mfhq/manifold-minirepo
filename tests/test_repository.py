@@ -492,12 +492,105 @@ def test_external_images(env, https_dir, caplog):
         assert not find_external_image(repo, '{}/moved/{}'.format(base_url, file_name), image)
         assert 'not an https URL' in caplog.text
 
-    # once the image is found at its URL, its zchunk file leaves the public tree
-    publish(repo, force=True)
+    # once the image is found at its URL, the next publication leaves its zchunk file out of the public tree
+    assert publish(repo).published
     assert list(env.public_dir.rglob('*.raw.zck')) == []
     assert env.read_root_index()['channels']['main']['image-url-prefix'] == base_url + '/images'
     with repo.db.session() as session:
         assert find_pending_uploads(repo, session) == []
+
+
+def test_external_config_changes(env, https_dir):
+    from manifold_mrepo.config import ConfigError, load_config
+
+    def write_config(omit: bool, prefix: str | None = https_dir.url) -> None:
+        env.write_config(
+            '[channels.main]\n'
+            + ('image-url-prefix = "{}"\n'.format(prefix) if prefix is not None else '')
+            + 'omit-local-images = {}\n'.format('true' if omit else 'false')
+        )
+
+    def local_images() -> int:
+        return len(list(env.public_dir.rglob('*.raw.zck')))
+
+    write_config(omit=False)
+    repo = env.repo()
+    env.bundle('core.manifold', [TestImage('org.example.Core')])
+    import_bundles(repo)
+    publish(repo)
+    zck = next(env.public_dir.rglob('*.raw.zck'))
+    uploaded = https_dir.path / zck.name
+    shutil.copy(zck, uploaded)
+    publish(repo)
+
+    # a zchunk file is only left out once we checked again that the image is at its URL
+    uploaded.unlink()
+    write_config(omit=True)
+    repo = env.repo()
+    publish(repo, force=True)
+    assert local_images() == 1
+    shutil.copy(zck, uploaded)
+    assert publish(repo).published
+    assert local_images() == 0
+
+    # without omit-local-images, the image is still served from its URL
+    write_config(omit=False)
+    repo = env.repo()
+    assert publish(repo, force=True).published
+    assert local_images() == 0
+    assert check_files(repo) == []
+
+    # without the prefix, it is nowhere
+    write_config(omit=True, prefix=None)
+    with pytest.raises(ConfigError, match='needs an image-url-prefix'):
+        load_config(env.dir / 'manifold-repo.toml')
+    write_config(omit=False, prefix=None)
+    repo = env.repo()
+    with pytest.raises(RepositoryError, match='neither in the public tree nor at its external URL'):
+        publish(repo, force=True)
+    assert len(check_files(repo)) == 1
+
+
+def test_pending_uploads_command(env, https_dir):
+    from click.testing import CliRunner
+
+    from manifold_mrepo.cli import cli
+
+    config = env.write_config('[channels.main]\nimage-url-prefix = "{}"\n'.format(https_dir.url))
+    env.bundle('core.manifold', [TestImage('org.example.Core')])
+    import_bundles(env.repo())
+
+    # the links of an earlier run whose upload did not finish can stay
+    uploads = env.dir / 'uploads'
+    for _ in range(2):
+        result = CliRunner().invoke(cli, ['-c', str(config), 'pending-uploads', '--link-to', str(uploads)])
+        assert result.exit_code == 0, result.output
+        assert len(list(uploads.iterdir())) == 1
+
+    # but a copy that was cut short is made again
+    (upload,) = uploads.iterdir()
+    size = upload.stat().st_size
+    upload.unlink()
+    upload.write_bytes(b'partial')
+    result = CliRunner().invoke(cli, ['-c', str(config), 'pending-uploads', '--link-to', str(uploads)])
+    assert result.exit_code == 0, result.output
+    assert upload.stat().st_size == size
+
+
+def test_pending_uploads_leave_out_pruned_images(env, https_dir):
+    from manifold_mrepo.external import find_pending_uploads
+
+    env.write_config(
+        '[channels.main]\nimage-url-prefix = "{}"\n'.format(https_dir.url), repository='keep-versions = 1\n'
+    )
+    repo = env.repo()
+    env.bundle('core1.manifold', [TestImage('org.example.Core', version='1')])
+    env.bundle('core2.manifold', [TestImage('org.example.Core', version='2')])
+    import_bundles(repo)
+
+    # importing only adds, but the next publication prunes version 1, so it needs no upload
+    with repo.db.session() as session:
+        assert [upload.image.version for upload in find_pending_uploads(repo, session)] == ['2']
 
 
 def test_grace_starts_at_publication(env):

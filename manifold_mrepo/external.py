@@ -24,6 +24,8 @@ from sqlalchemy import select
 from manifold_mrepo import __version__
 from manifold_mrepo.db import Image
 from manifold_mrepo.repo import Repository
+from manifold_mrepo.bases import kept_images
+from manifold_mrepo.config import ChannelConfig
 from manifold_mrepo.bindings import GLib, Manifold
 
 log = logging.getLogger(__name__)
@@ -90,11 +92,25 @@ def find_external_image(repo: Repository, url: str, image: Image) -> bool:
     return header_size == image.zck_header_size and header_sha256 == image.zck_header_sha256
 
 
+def is_external(channel: ChannelConfig, image: Image) -> bool:
+    """
+    Check whether clients find an image at its external URL. An image of the index
+    has to be there below the current image URL prefix. A removed image is only
+    downloaded by clients with an older index, which named the prefix we found it at.
+    """
+    if not image.is_active:
+        return image.external_url is not None
+    return channel.image_url_prefix is not None and image.external_url == external_image_url(
+        channel.image_url_prefix, image
+    )
+
+
 def check_external_images(repo: Repository, session, *, recheck: bool = False) -> None:
     """
     Look for the active images of every channel with an image URL prefix at their
     URL there. An image that was found at its current URL is not checked again,
-    unless recheck is set.
+    unless recheck is set, or the next publication would leave out its zchunk file,
+    which can not be undone.
     """
     for channel in repo.config.channels.values():
         if channel.image_url_prefix is None:
@@ -102,12 +118,20 @@ def check_external_images(repo: Repository, session, *, recheck: bool = False) -
         images = session.scalars(select(Image).where(Image.channel == channel.name, Image.removed_at.is_(None)))
         for image in images:
             url = external_image_url(channel.image_url_prefix, image)
-            if not recheck and image.external_url == url:
+            to_omit = channel.omit_local_images and repo.public_path(image.zck_location).exists()
+            if not recheck and not to_omit and image.external_url == url:
                 continue
-            found = find_external_image(repo, url, image)
-            if found:
+            found_url = url if find_external_image(repo, url, image) else None
+            if found_url == image.external_url:
+                continue
+            if found_url is not None:
                 log.info('Found %s at %s', image.zck_name, url)
-            image.external_url = url if found else None
+            elif image.external_url is not None:
+                log.warning('%s was not found at %s', image.zck_name, url)
+            image.external_url = found_url
+            # whether the image is found decides whether its zchunk file is in the public tree
+            if channel.omit_local_images:
+                repo.db.mark_dirty(session)
 
 
 @dataclass
@@ -131,14 +155,22 @@ def _external_images(repo: Repository, session, *, pending: bool) -> list[Extern
             query = query.where(Image.removed_at.is_(None), Image.external_url.is_(None))
         for image in session.scalars(query.order_by(Image.component_id, Image.version, Image.revision)):
             url = external_image_url(channel.image_url_prefix, image)
+            # clients with an older index download a removed image from where we found it, see is_external()
+            if not image.is_active and image.external_url is not None:
+                url = image.external_url
             found.append(ExternalImage(image, url, repo.public_path(image.zck_location)))
     return found
 
 
 def find_pending_uploads(repo: Repository, session) -> list[ExternalImage]:
-    """Find the active images of channels with an image URL prefix that were not found at their URL yet."""
+    """
+    Find the active images of channels with an image URL prefix that were not found
+    at their URL yet, leaving out those that the next publication prunes.
+    """
     check_external_images(repo, session)
-    return _external_images(repo, session, pending=True)
+    active = session.scalars(select(Image).where(Image.removed_at.is_(None))).all()
+    kept = kept_images(active, repo.config.keep_versions)
+    return [upload for upload in _external_images(repo, session, pending=True) if upload.image.verity_hash in kept]
 
 
 def find_external_files(repo: Repository, session) -> list[ExternalImage]:
