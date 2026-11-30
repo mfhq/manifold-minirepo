@@ -78,18 +78,14 @@ def _do_import(repo, bundles: list[Path]) -> bool:
     return not result.rejected
 
 
-def _do_publish(repo, force: bool, recheck_external: bool) -> None:
+def _do_publish(repo, force: bool) -> None:
     from manifold_mrepo.publish import publish
 
-    result = _run(publish, repo, force=force, recheck_external=recheck_external)
-    for name in result.retired:
-        click.echo('Retired {}'.format(name))
+    result = _run(publish, repo, force=force)
     if result.published:
         click.echo('Published {}'.format(', '.join(result.architectures) or 'an empty repository'))
     else:
         click.echo('Nothing to publish')
-    for name in result.deleted:
-        click.echo('Deleted {}'.format(name))
 
 
 @cli.command('import')
@@ -106,13 +102,12 @@ def import_cmd(state: _CmdContext, bundles: tuple[Path, ...]):
 
 @cli.command()
 @click.option('--force', is_flag=True, help='Publish even if nothing changed.')
-@click.option('--recheck-external', is_flag=True, help='Check again which images are found at their external URL.')
 @click.pass_obj
-def publish(state: _CmdContext, force: bool, recheck_external: bool):
+def publish(state: _CmdContext, force: bool):
     """Publish the repository and refresh metadata."""
     repo = state.repo
     with repo.lock():
-        _do_publish(repo, force, recheck_external)
+        _do_publish(repo, force)
 
 
 @cli.command()
@@ -128,9 +123,26 @@ def update(state: _CmdContext, force: bool):
             # an error of ours, like a full disk, stops the import, but the root index still has to be renewed
             e.show()
             ok = False
-        _do_publish(repo, force, False)
+        _do_publish(repo, force)
     if not ok:
         sys.exit(1)
+
+
+@cli.command()
+@click.option('--recheck-external', is_flag=True, help='Check again which images are found at their external URL.')
+@click.pass_obj
+def cleanup(state: _CmdContext, recheck_external: bool):
+    """Prune old images and remove unneeded files."""
+    repo = state.repo
+    from manifold_mrepo.cleanup import cleanup
+
+    with repo.lock():
+        result = _run(cleanup, repo, recheck_external=recheck_external)
+    for name in result.retired:
+        click.echo('Retired {}'.format(name))
+    for name in result.deleted:
+        click.echo('Deleted {}'.format(name))
+    click.echo('Removed {} unused files'.format(result.removed_files))
 
 
 @cli.command('list')
@@ -168,15 +180,15 @@ def remove(state: _CmdContext, component: str, version: str | None, arch: str | 
         click.echo('Removed {}'.format(image.describe()))
 
 
-@cli.command('list-external-pending')
+@cli.command('external-pending')
 @click.option(
     '--link-to',
     type=click.Path(path_type=Path, file_okay=False),
     help='Link the images to this directory, under the names they have to be uploaded as.',
 )
 @click.pass_obj
-def list_external_pending(state: _CmdContext, link_to: Path | None):
-    """List missing external artifact uploads."""
+def external_pending(state: _CmdContext, link_to: Path | None):
+    """Manage missing external artifact uploads."""
     repo = state.repo
     from manifold_mrepo.external import find_pending_artifacts
     from manifold_mrepo.utils.files import link_or_copy
@@ -187,7 +199,7 @@ def list_external_pending(state: _CmdContext, link_to: Path | None):
         for upload in pending:
             click.echo('{}\t{}'.format(upload.image.zck_name, upload.url))
             if not upload.path.exists():
-                # an earlier publication left it out, when it was found at a different image URL prefix
+                # cleanup removed it, when it was found at a different image URL prefix
                 click.echo('{} is not in the public tree any more'.format(upload.image.zck_name), err=True)
                 missing = True
                 continue

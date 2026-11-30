@@ -184,7 +184,7 @@ def load_config(path: Path) -> Config:
     if config.valid_days < 1 or config.keep_versions < 1 or config.grace_days < 0:
         raise ConfigError('[repository] valid-days and keep-versions must be at least 1, grace-days at least 0')
 
-    # publish replaces the public tree as a whole, which would delete anything else below it
+    # publish serves everything below the public tree and replaces it as a whole, so our own files stay out of it
     for name, value in (
         ('The configuration file', config.config_file),
         ('[paths] database', config.database),

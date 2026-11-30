@@ -17,6 +17,7 @@ from conftest import ARCH, JXL_DATA, TestImage
 from manifold_mrepo.db import PUBLISH_STATE_ID, Image, PublishState
 from manifold_mrepo.repo import RepositoryError
 from manifold_mrepo.manage import check_files, remove_images
+from manifold_mrepo.cleanup import cleanup
 from manifold_mrepo.publish import publish
 from manifold_mrepo.bindings import GLib, Manifold, AppStream
 from manifold_mrepo.importer import import_bundles
@@ -193,6 +194,9 @@ def test_catalog_files(env):
     publish(repo)
     location1 = _icon_location(env, '64x64/org.example.App.jxl')
     assert location1 != location2
+    # and cleanup keeps them, as well as the shared screenshot
+    cleanup(repo)
+    assert check_files(repo) == []
 
 
 def test_files_of_rejected_bundles(env):
@@ -213,6 +217,41 @@ def test_files_of_rejected_bundles(env):
     publish(repo)
     screenshot = env.public_dir / 'main' / ARCH / 'media' / 'org.example.App' / 'screenshot.jxl'
     assert screenshot.read_bytes() == JXL_DATA + b'good'
+    assert check_files(repo) == []
+
+
+def test_cleanup_removes_unused_files(env):
+    from click.testing import CliRunner
+
+    from manifold_mrepo.cli import cli
+
+    def files() -> set[str]:
+        return {p.relative_to(env.public_dir).as_posix() for p in env.public_dir.rglob('*') if p.is_file()}
+
+    core = TestImage('org.example.Core')
+    env.bundle('core.manifold', [core])
+    repo = env.repo()
+    import_bundles(repo)
+    publish(repo)
+    published = files()
+
+    # a rejected bundle leaves files behind, which publications keep, like any other file in the tree
+    bad = TestImage('org.example.App', kind='app', base=core, seed='bad')
+    env.bundle('bad.manifold', [bad, TestImage('org.example.Core', seed='other')])
+    assert 'bad.manifold' in import_bundles(repo).rejected
+    (env.public_dir / 'README').write_text('Hello\n')
+    assert publish(repo, force=True).published
+    # the zchunk file and manifest of the app, its icon, its screenshot, and our README
+    assert len(files() - published) == 5
+
+    # cleanup removes what no image needs from the pool and the media directories, and nothing else
+    config = str(env.dir / 'manifold-repo.toml')
+    result = CliRunner().invoke(cli, ['-c', config, 'cleanup'])
+    assert result.exit_code == 0, result.output
+    assert 'Removed 4 unused files' in result.output
+    assert files() == published | {'README'}
+    assert not (env.public_dir / 'pool' / 'org' / 'example' / 'App').exists()
+    assert not (env.public_dir / 'main' / ARCH / 'media' / 'org.example.App').exists()
     assert check_files(repo) == []
 
 
@@ -307,7 +346,7 @@ def test_sdk_bases(env):
     with pytest.raises(RepositoryError, match='org.example.App.Sdk 1-1'):
         remove_images(repo, 'org.example.Kit.Sdk')
 
-    # once the SDKs are rebuilt, in bundles of their own, the old revisions leave the index
+    # once the SDKs are rebuilt, in bundles of their own, cleanup prunes the old revisions
     kit_sdk2 = TestImage('org.example.Kit.Sdk', kind='kit', revision=2, base=kit2, base_sdk=platform_sdk, sdk=True)
     env.bundle('kit-sdk2.manifold', [kit_sdk2])
     env.bundle(
@@ -315,6 +354,7 @@ def test_sdk_bases(env):
         [TestImage('org.example.App.Sdk', kind='app', revision=2, base=app, base_sdk=kit_sdk2, sdk=True)],
     )
     assert import_bundles(repo).rejected == {}
+    cleanup(repo)
     publish(repo)
     index = env.read_index()
     for component_id in ('org.example.Kit', 'org.example.Kit.Sdk', 'org.example.App.Sdk'):
@@ -369,9 +409,12 @@ def test_revisions(env):
     publish(repo)
     old_files = sorted(p.name for p in (env.public_dir / 'pool' / 'org/example/Core').iterdir())
 
-    # a new revision of the version replaces the old one in the index
+    # a new revision of the version is added next to the old one, until cleanup prunes that
     env.bundle('core2.manifold', [TestImage('org.example.Core', revision=2)])
     assert import_bundles(repo).added == ['org.example.Core 1-2 (x86_64)']
+    publish(repo)
+    assert _versions(env.read_index(), 'org.example.Core') == ['1-2', '1-1']
+    assert cleanup(repo).retired == ['org.example.Core 1-1 (x86_64)']
     publish(repo)
     assert _versions(env.read_index(), 'org.example.Core') == ['1-2']
     # its files stay downloadable for clients that still have the older index
@@ -382,10 +425,11 @@ def test_revisions(env):
     env.bundle('core2b.manifold', [TestImage('org.example.Core', revision=2, seed='b')])
     assert 'as a different image' in import_bundles(repo).rejected['core2b.manifold']
 
-    # an older revision is only added, and the next publication prunes it again
+    # an older revision is only added, and cleanup prunes it again
     env.bundle('core1b.manifold', [TestImage('org.example.Core', revision=1, seed='b')])
     assert import_bundles(repo).added == ['org.example.Core 1-1 (x86_64)']
-    assert publish(repo).retired == ['org.example.Core 1-1 (x86_64)']
+    assert cleanup(repo).retired == ['org.example.Core 1-1 (x86_64)']
+    publish(repo)
     assert _versions(env.read_index(), 'org.example.Core') == ['1-2']
 
 
@@ -399,8 +443,8 @@ def test_retention_keeps_bases(env):
     import_bundles(repo)
 
     # the app still builds on the first core, so both cores stay, the newest first
-    result = publish(repo)
-    assert result.retired == []
+    assert cleanup(repo).retired == []
+    publish(repo)
     index = env.read_index()
     assert _versions(index, 'org.example.Core') == ['2-1', '1-1']
     assert _versions(index, 'org.example.App') == ['1-1']
@@ -408,8 +452,8 @@ def test_retention_keeps_bases(env):
     # once the app moves on, the old core and the old app leave the index
     env.bundle('app2.manifold', [TestImage('org.example.App', kind='app', version='2', base=core2)])
     import_bundles(repo)
-    result = publish(repo)
-    assert sorted(result.retired) == ['org.example.App 1-1 (x86_64)', 'org.example.Core 1-1 (x86_64)']
+    assert sorted(cleanup(repo).retired) == ['org.example.App 1-1 (x86_64)', 'org.example.Core 1-1 (x86_64)']
+    publish(repo)
     index = env.read_index()
     assert _versions(index, 'org.example.Core') == ['2-1']
     assert _versions(index, 'org.example.App') == ['2-1']
@@ -441,16 +485,23 @@ def test_republish_and_expiry(env):
         state.valid_until -= timedelta(days=4)
     assert publish(repo).published
 
-    # a removed image is deleted once its grace period is over
+    # a removed image leaves the index with the next publication, but its files stay for the grace period
     assert len(remove_images(repo, 'org.example.Core')) == 1
+    assert publish(repo).published
+    # a channel without images has no architectures
+    assert env.read_root_index()['channels']['main']['architectures'] == {}
+    assert cleanup(repo).deleted == []
+    assert (env.public_dir / 'pool' / 'org').exists()
+
+    # cleanup deletes it, and its files, once the grace period is over
     with repo.db.session() as session:
         for image in session.query(Image):
             image.removed_at -= timedelta(days=repo.config.grace_days + 1)
-    result = publish(repo)
+    result = cleanup(repo)
     assert result.deleted == ['org.example.Core 1-1 (x86_64)']
-    # a channel without images has no architectures
-    assert env.read_root_index()['channels']['main']['architectures'] == {}
-    assert not (env.public_dir / 'pool' / 'org').exists()
+    assert result.removed_files == 2
+    assert not (env.public_dir / 'pool').exists()
+    assert not publish(repo).published
 
 
 def test_external_images(env, https_dir, caplog):
@@ -461,11 +512,11 @@ def test_external_images(env, https_dir, caplog):
     env.bundle('core.manifold', [TestImage('org.example.Core')])
     import_bundles(repo)
 
-    from manifold_mrepo.external import find_pending_uploads
+    from manifold_mrepo.external import find_pending_artifacts
 
     # an image that is not at its URL yet is published from the repository
     with repo.db.session() as session:
-        pending = find_pending_uploads(repo, session)
+        pending = find_pending_artifacts(repo, session)
         assert len(pending) == 1
         upload = pending[0]
         file_name = upload.image.zck_name
@@ -476,7 +527,7 @@ def test_external_images(env, https_dir, caplog):
     # a different file at the URL does not count
     (served_dir / 'images').mkdir()
     (served_dir / 'images' / file_name).write_bytes(b'not the image')
-    publish(repo, force=True)
+    cleanup(repo)
     assert len(list(env.public_dir.rglob('*.raw.zck'))) == 1
 
     # hosts like GitHub redirect to another location, which has to be https as well
@@ -492,12 +543,15 @@ def test_external_images(env, https_dir, caplog):
         assert not find_external_image(repo, '{}/moved/{}'.format(base_url, file_name), image)
         assert 'not an https URL' in caplog.text
 
-    # once the image is found at its URL, the next publication leaves its zchunk file out of the public tree
-    assert publish(repo).published
+    # once the image is found at its URL, cleanup removes its zchunk file from the public tree
+    assert cleanup(repo).removed_files == 1
     assert list(env.public_dir.rglob('*.raw.zck')) == []
     assert env.read_root_index()['channels']['main']['image-url-prefix'] == base_url + '/images'
     with repo.db.session() as session:
-        assert find_pending_uploads(repo, session) == []
+        assert find_pending_artifacts(repo, session) == []
+    # and publications do not bring it back
+    assert publish(repo, force=True).published
+    assert list(env.public_dir.rglob('*.raw.zck')) == []
 
 
 def test_external_config_changes(env, https_dir):
@@ -521,16 +575,17 @@ def test_external_config_changes(env, https_dir):
     zck = next(env.public_dir.rglob('*.raw.zck'))
     uploaded = https_dir.path / zck.name
     shutil.copy(zck, uploaded)
-    publish(repo)
+    cleanup(repo)
+    assert local_images() == 1
 
-    # a zchunk file is only left out once we checked again that the image is at its URL
+    # a zchunk file is only removed once we checked again that the image is at its URL
     uploaded.unlink()
     write_config(omit=True)
     repo = env.repo()
-    publish(repo, force=True)
+    cleanup(repo)
     assert local_images() == 1
     shutil.copy(zck, uploaded)
-    assert publish(repo).published
+    cleanup(repo)
     assert local_images() == 0
 
     # without omit-local-images, the image is still served from its URL
@@ -546,9 +601,30 @@ def test_external_config_changes(env, https_dir):
         load_config(env.dir / 'manifold-repo.toml')
     write_config(omit=False, prefix=None)
     repo = env.repo()
-    with pytest.raises(RepositoryError, match='neither in the public tree nor at its external URL'):
-        publish(repo, force=True)
     assert len(check_files(repo)) == 1
+
+
+def test_omit_waits_for_published_prefix(env, https_dir):
+    env.bundle('core1.manifold', [TestImage('org.example.Core', version='1')])
+    env.bundle('core2.manifold', [TestImage('org.example.Core', version='2')])
+    repo = env.repo()
+    import_bundles(repo)
+    publish(repo)
+    zck1, zck2 = sorted(env.public_dir.rglob('*.raw.zck'), key=lambda path: '_1-' not in path.name)
+    for zck in (zck1, zck2):
+        shutil.copy(zck, https_dir.path / zck.name)
+
+    # clients with the published index do not know the prefix yet, so they still need the local files
+    env.write_config('[channels.main]\nimage-url-prefix = "{}"\nomit-local-images = true\n'.format(https_dir.url))
+    repo = env.repo()
+    assert cleanup(repo).removed_files == 0
+    assert zck1.exists() and zck2.exists()
+
+    # once they do, only a removed image keeps its local file, for clients with an older index
+    remove_images(repo, 'org.example.Core', '1')
+    publish(repo, force=True)
+    assert cleanup(repo).removed_files == 1
+    assert zck1.exists() and not zck2.exists()
 
 
 def test_pending_uploads_command(env, https_dir):
@@ -563,7 +639,7 @@ def test_pending_uploads_command(env, https_dir):
     # the links of an earlier run whose upload did not finish can stay
     uploads = env.dir / 'uploads'
     for _ in range(2):
-        result = CliRunner().invoke(cli, ['-c', str(config), 'pending-uploads', '--link-to', str(uploads)])
+        result = CliRunner().invoke(cli, ['-c', str(config), 'list-external-pending', '--link-to', str(uploads)])
         assert result.exit_code == 0, result.output
         assert len(list(uploads.iterdir())) == 1
 
@@ -572,13 +648,13 @@ def test_pending_uploads_command(env, https_dir):
     size = upload.stat().st_size
     upload.unlink()
     upload.write_bytes(b'partial')
-    result = CliRunner().invoke(cli, ['-c', str(config), 'pending-uploads', '--link-to', str(uploads)])
+    result = CliRunner().invoke(cli, ['-c', str(config), 'list-external-pending', '--link-to', str(uploads)])
     assert result.exit_code == 0, result.output
     assert upload.stat().st_size == size
 
 
-def test_pending_uploads_leave_out_pruned_images(env, https_dir):
-    from manifold_mrepo.external import find_pending_uploads
+def test_pending_uploads_of_pruned_images(env, https_dir):
+    from manifold_mrepo.external import find_pending_artifacts
 
     env.write_config(
         '[channels.main]\nimage-url-prefix = "{}"\n'.format(https_dir.url), repository='keep-versions = 1\n'
@@ -588,9 +664,12 @@ def test_pending_uploads_leave_out_pruned_images(env, https_dir):
     env.bundle('core2.manifold', [TestImage('org.example.Core', version='2')])
     import_bundles(repo)
 
-    # importing only adds, but the next publication prunes version 1, so it needs no upload
+    # importing only adds, so both versions are in the index and need an upload, until cleanup prunes one
     with repo.db.session() as session:
-        assert [upload.image.version for upload in find_pending_uploads(repo, session)] == ['2']
+        assert sorted(upload.image.version for upload in find_pending_artifacts(repo, session)) == ['1', '2']
+    cleanup(repo)
+    with repo.db.session() as session:
+        assert [upload.image.version for upload in find_pending_artifacts(repo, session)] == ['2']
 
 
 def test_grace_starts_at_publication(env):
@@ -608,8 +687,9 @@ def test_grace_starts_at_publication(env):
         state.valid_until -= timedelta(days=repo.config.grace_days + 2)
         for image in session.query(Image).where(Image.removed_at.is_not(None)):
             image.removed_at -= timedelta(days=repo.config.grace_days + 1)
-    result = publish(repo)
-    assert result.published and result.deleted == []
+    assert cleanup(repo).deleted == []
+    assert publish(repo).published
+    assert cleanup(repo).deleted == []
     assert len(list((env.public_dir / 'pool').rglob('*.raw.zck'))) == 2
 
 
@@ -635,6 +715,25 @@ def test_public_dir_checks(env):
     repo = env.repo()
     with pytest.raises(RepositoryError, match='symbolic link'):
         publish(repo)
+
+
+def test_unreadable_tree(env):
+    env.bundle('core.manifold', [TestImage('org.example.Core')])
+    repo = env.repo()
+    import_bundles(repo)
+    publish(repo)
+    root = env.read_root_index()
+
+    # a directory that we can not read would be missing from the new tree, so nothing is published
+    pool_dir = env.public_dir / 'pool' / 'org'
+    pool_dir.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            publish(repo, force=True)
+    finally:
+        pool_dir.chmod(0o755)
+    assert env.read_root_index() == root
+    assert check_files(repo) == []
 
 
 def test_external_files(env, https_dir):
@@ -666,7 +765,7 @@ def test_external_files(env, https_dir):
     with repo.db.session() as session:
         for image in session.query(Image).where(Image.removed_at.is_not(None)):
             image.removed_at -= timedelta(days=repo.config.grace_days + 1)
-    publish(repo)
+    cleanup(repo)
     remaining = external_files()
     assert len(remaining) == 1 and remaining[0] != first[0]
 

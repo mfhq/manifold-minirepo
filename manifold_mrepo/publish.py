@@ -5,16 +5,15 @@
 """
 Publishing the repository.
 
-We build the whole public tree next to the published one, from links to the
-files of the published one, and then swap the two directories with one
-rename. Readers see either the old tree or the new one, never a mix of both,
-and the files that nothing needs any more go away with the old tree.
+A publication writes the indices of what the database lists, and nothing else.
+We build the new public tree next to the published one, from links to all files
+of the published one but its indices, and then swap the two directories with
+one rename.
 """
 
 import os
 import json
 import shutil
-import logging
 from pathlib import Path
 from datetime import datetime, timedelta
 from collections import defaultdict
@@ -24,8 +23,7 @@ from sqlalchemy import select
 
 from manifold_mrepo.db import PUBLISH_STATE_ID, Image, PublishState, utcnow
 from manifold_mrepo.repo import Repository, RepositoryError
-from manifold_mrepo.bases import kept_images
-from manifold_mrepo.config import ChannelConfig
+from manifold_mrepo.config import Config, ChannelConfig
 from manifold_mrepo.layout import (
     CATALOG_NAME,
     ICON_INDEX_NAME,
@@ -37,14 +35,11 @@ from manifold_mrepo.layout import (
 )
 from manifold_mrepo.catalog import build_catalog
 from manifold_mrepo.bindings import GLib, Manifold
-from manifold_mrepo.external import is_external, check_external_images
 from manifold_mrepo.versions import newest_first
 from manifold_mrepo.utils.files import write_file, link_or_copy, zstd_compress
 from manifold_mrepo.utils.sshsig import SignatureError, public_key_of_signature
 from manifold_mrepo.utils.hashing import hash_bytes
 from manifold_mrepo.utils.renameat2 import exchange_paths
-
-log = logging.getLogger(__name__)
 
 STAGING_SUFFIX = '.new'
 
@@ -63,32 +58,15 @@ class PublishResult:
 
     published: bool = False
     architectures: list[str] = field(default_factory=list)
-    # images that left the index, as they are neither among the newest nor a base of those, see kept_images()
-    retired: list[str] = field(default_factory=list)
-    # images that were removed from the database, as their grace period was over
-    deleted: list[str] = field(default_factory=list)
 
 
-def apply_retention(repo: Repository, session, now: datetime) -> list[str]:
-    """
-    Prune the index: the images that kept_images() does not keep leave it. Importing
-    only adds images, so this is where a new revision replaces the old one, once no
-    kept image has the old one as its base any more.
-    """
-    active = session.scalars(select(Image).where(Image.removed_at.is_(None))).all()
-    kept = kept_images(active, repo.config.keep_versions)
-    retired = []
-    for image in active:
-        if image.verity_hash in kept:
-            continue
-        image.removed_at = now
-        repo.db.mark_dirty(session)
-        retired.append(image.describe())
-    return retired
-
-
-def _expired_before(repo: Repository, now: datetime) -> datetime:
-    return now - timedelta(days=repo.config.grace_days)
+def is_index_file(config: Config, location: str) -> bool:
+    """Whether a file of the public tree is one that every publication writes anew."""
+    parts = location.split('/')
+    if len(parts) == 1:
+        return location in (ROOT_INDEX_NAME, ROOT_SIGNATURE_NAME, public_key_name(config.id))
+    # "<channel>/<architecture>/<name>", the pool and the media directories are deeper than that
+    return len(parts) == 3 and parts[2] in (COMPONENT_INDEX_NAME, CATALOG_NAME, ICON_INDEX_NAME)
 
 
 def _publish_needed(repo: Repository, session, now: datetime) -> bool:
@@ -99,11 +77,11 @@ def _publish_needed(repo: Repository, session, now: datetime) -> bool:
     if state is None or state.dirty:
         return True
     # renew the root index once half of its validity period has passed
-    if now >= state.date + (state.valid_until - state.date) / 2:
-        return True
-    # the files of removed images leave the tree once their grace period is over
-    expired = session.scalars(select(Image).where(Image.removed_at <= _expired_before(repo, now))).first()
-    return expired is not None
+    return now >= state.date + (state.valid_until - state.date) / 2
+
+
+def _raise(error: OSError):
+    raise error
 
 
 class _TreeBuilder:
@@ -118,16 +96,16 @@ class _TreeBuilder:
         # the architectures that some channel has images for
         self.architectures = set()
 
-    def _link(self, location: str) -> None:
-        """Link a file of the published tree into the staging directory."""
-        dest = self.staging_dir / location
-        if dest.exists():
-            # images can share icons and screenshots
-            return
-        src = self.repo.public_path(location)
-        if not src.exists():
-            raise RepositoryError('{} is missing from the public tree'.format(src))
-        link_or_copy(src, dest)
+    def link_tree(self) -> None:
+        """Link all files of the published tree into the staging directory, but its indices."""
+        public_dir = self.repo.config.public_dir
+        # a directory that we can not read would be missing from the new tree
+        for dirpath, _, filenames in os.walk(public_dir, onerror=_raise):
+            for name in filenames:
+                path = Path(dirpath, name)
+                location = path.relative_to(public_dir).as_posix()
+                if not is_index_file(self.config, location):
+                    link_or_copy(path, self.staging_dir / location)
 
     def _write_files(self, directory: Path, files: dict[str, bytes]) -> dict:
         """Write files, and return their file entries by name."""
@@ -150,36 +128,6 @@ class _TreeBuilder:
             },
             'zck-header': {'size': image.zck_header_size, 'sha256': image.zck_header_sha256},
         }
-
-    def _take_over_files(self, images: list[Image]) -> None:
-        """
-        Link the zchunk files, manifests, icons and screenshots of images into the staging directory.
-        The media directories keep the icons and screenshots of every version, so an older version
-        can become the newest again. The zchunk file is left out if the image is at its external URL,
-        and either the channel omits local images or an earlier publication left it out already.
-        """
-        for image in images:
-            self._link(image.manifest_location)
-            for catalog_file in image.catalog_files:
-                self._link(catalog_file.location)
-
-            channel = self.config.channels[image.channel]
-            local = self.repo.public_path(image.zck_location).exists()
-            # we only start to leave out the zchunk file of an image of the index, which we checked
-            # at its URL just now; a removed image keeps the file it still has
-            if is_external(channel, image) and (channel.omit_local_images and image.is_active or not local):
-                continue
-            if not local and not image.is_active:
-                # nothing can bring it back, and only clients with an older index still look for it
-                log.warning(
-                    'The image of %s is neither in the public tree nor at a known external URL', image.describe()
-                )
-                continue
-            if not local:
-                raise RepositoryError(
-                    'The image of {} is neither in the public tree nor at its external URL'.format(image.describe())
-                )
-            self._link(image.zck_location)
 
     def _build_catalog(self, channel: ChannelConfig, arch: str, newest: list[Image]) -> dict[str, bytes]:
         """Build the catalog and the icon index of the newest images."""
@@ -225,12 +173,7 @@ class _TreeBuilder:
 
     def build_root_index(self, serial: int, valid_until: datetime) -> bytes:
         """Build the whole tree, and return its root index."""
-        images = self.session.scalars(select(Image)).all()
-        active = [image for image in images if image.is_active]
-        # removed images stay downloadable for their grace period, for clients that have an older index
-        expired_before = _expired_before(self.repo, self.now)
-        lingering = [image for image in images if not image.is_active and image.removed_at > expired_before]
-        self._take_over_files(active + lingering)
+        active = self.session.scalars(select(Image).where(Image.removed_at.is_(None))).all()
 
         channels = {}
         for channel in self.config.channels.values():
@@ -261,36 +204,19 @@ class _TreeBuilder:
 
 
 def _swap_into_place(staging_dir: Path, public_dir: Path) -> None:
-    if public_dir.exists():
-        try:
-            exchange_paths(staging_dir, public_dir)
-        except OSError as e:
-            raise RepositoryError(
-                'Unable to replace {}: {}. Its filesystem has to support swapping directories with '
-                'renameat2(), which NFS and CIFS do not.'.format(public_dir, e.strerror)
-            )
-        # the staging directory holds the old tree now; the new tree is published already, so
-        # we do not fail over what is left of the old one, the next publication removes it
-        shutil.rmtree(staging_dir, ignore_errors=True)
-    else:
-        public_dir.parent.mkdir(parents=True, exist_ok=True)
-        os.rename(staging_dir, public_dir)
+    try:
+        exchange_paths(staging_dir, public_dir)
+    except OSError as e:
+        raise RepositoryError(
+            'Unable to replace {}: {}. Its filesystem has to support swapping directories with '
+            'renameat2(), which NFS and CIFS do not.'.format(public_dir, e.strerror)
+        )
+    # the staging directory holds the old tree now; the new tree is published already, so
+    # we do not fail over what is left of the old one, the next publication removes it
+    shutil.rmtree(staging_dir, ignore_errors=True)
 
 
-def forget_expired_images(repo: Repository, now: datetime) -> list[str]:
-    """
-    Remove the images whose grace period is over from the database. We run this
-    after a publication, which already left their files out of the public tree.
-    """
-    deleted = []
-    with repo.db.session() as session:
-        for image in session.scalars(select(Image).where(Image.removed_at <= _expired_before(repo, now))):
-            deleted.append(image.describe())
-            session.delete(image)
-    return deleted
-
-
-def publish(repo: Repository, *, force: bool = False, recheck_external: bool = False) -> PublishResult:
+def publish(repo: Repository, *, force: bool = False) -> PublishResult:
     """
     Publish the repository, if anything changed, or if the root index has to be
     renewed.
@@ -302,10 +228,10 @@ def publish(repo: Repository, *, force: bool = False, recheck_external: bool = F
     now = utcnow()
 
     repo.check_public_dir()
+    # the first publication swaps the tree with an empty one
+    public_dir.mkdir(parents=True, exist_ok=True)
 
     with repo.db.session() as session:
-        result.retired = apply_retention(repo, session, now)
-        check_external_images(repo, session, recheck=recheck_external)
         if not force and not _publish_needed(repo, session, now):
             return result
 
@@ -323,6 +249,7 @@ def publish(repo: Repository, *, force: bool = False, recheck_external: bool = F
         builder = _TreeBuilder(repo, session, staging_dir, now)
 
         try:
+            builder.link_tree()
             root_index = zstd_compress(builder.build_root_index(serial, valid_until))
             try:
                 signature = signer.sign(Manifold.SignatureScope.REPO, GLib.Bytes.new(root_index))
@@ -353,5 +280,4 @@ def publish(repo: Repository, *, force: bool = False, recheck_external: bool = F
         result.published = True
         result.architectures = sorted(builder.architectures)
 
-    result.deleted = forget_expired_images(repo, now)
     return result

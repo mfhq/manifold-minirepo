@@ -27,7 +27,7 @@ class Repository:
     The files are kept in the public tree itself: images and manifests in its
     pool, icons and screenshots in the media directories of the catalogs. A
     publication builds a new tree from links to the files of the current one,
-    and leaves out what is no longer needed. Only temporary files are kept
+    and cleanup removes what is no longer needed. Only temporary files are kept
     elsewhere, next to the tree.
     """
 

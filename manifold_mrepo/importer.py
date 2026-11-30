@@ -195,7 +195,7 @@ def _check_bases(session, incoming_images: list[_IncomingImage]) -> None:
 def _check_against_repository(session, incoming: _IncomingImage) -> None:
     """
     Check that an image does not conflict with the images already in the repository.
-    Older images stay, until publish prunes those that nothing needs any more.
+    Older images stay, until cleanup prunes those that nothing needs any more.
     """
 
     # a component ID has the same component kind and SDK flag everywhere in the repository
