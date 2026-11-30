@@ -24,6 +24,7 @@ from sqlalchemy import select
 
 from manifold_mrepo.db import PUBLISH_STATE_ID, Image, PublishState, utcnow
 from manifold_mrepo.repo import Repository, RepositoryError
+from manifold_mrepo.bases import kept_images
 from manifold_mrepo.config import ChannelConfig
 from manifold_mrepo.layout import (
     CATALOG_NAME,
@@ -62,7 +63,7 @@ class PublishResult:
 
     published: bool = False
     architectures: list[str] = field(default_factory=list)
-    # images that left the index because only the newest versions are kept
+    # images that left the index, as they are neither among the newest nor a base of those, see kept_images()
     retired: list[str] = field(default_factory=list)
     # images that were removed from the database, as their grace period was over
     deleted: list[str] = field(default_factory=list)
@@ -70,43 +71,14 @@ class PublishResult:
 
 def apply_retention(repo: Repository, session, now: datetime) -> list[str]:
     """
-    Remove all but the newest versions of every component from the index.
-    We never remove an image that a kept image builds on.
+    Prune the index: the images that kept_images() does not keep leave it. Importing
+    only adds images, so this is where a new revision replaces the old one, once no
+    kept image has the old one as its base any more.
     """
-    keep_versions = repo.config.keep_versions
-    groups = defaultdict(list)
-    for image in session.scalars(select(Image).where(Image.removed_at.is_(None))):
-        groups[(image.channel, image.architecture, image.component_id)].append(image)
-
-    kept = set()
-    candidates = []
-    for images in groups.values():
-        ordered = newest_first(images)
-        kept.update(image.verity_hash for image in ordered[:keep_versions])
-        candidates.extend(ordered[keep_versions:])
-
-    # keep the base of every kept image too, recursively: the exact image it was built on if we
-    # still have that, or else the newest image that provides its base identity
-    active = [image for images in groups.values() for image in images]
-    by_content = {(image.architecture, image.content_hash): image for image in active}
-    by_identity = defaultdict(list)
-    for image in active:
-        by_identity[(image.architecture, image.identity)].append(image)
-    pending = [image for image in active if image.verity_hash in kept]
-    while pending:
-        image = pending.pop()
-        if image.base_identity is None:
-            continue
-        base = by_content.get((image.architecture, image.base_content_hash))
-        if base is None:
-            providers = by_identity.get((image.architecture, image.base_identity))
-            base = newest_first(providers)[0] if providers else None
-        if base is not None and base.verity_hash not in kept:
-            kept.add(base.verity_hash)
-            pending.append(base)
-
+    active = session.scalars(select(Image).where(Image.removed_at.is_(None))).all()
+    kept = kept_images(active, repo.config.keep_versions)
     retired = []
-    for image in candidates:
+    for image in active:
         if image.verity_hash in kept:
             continue
         image.removed_at = now

@@ -262,6 +262,80 @@ def test_invalid_images(env):
     assert 'same version as 1.00' in result.rejected['core2.manifold']
 
 
+def test_base_of_other_architecture(env):
+    repo = env.repo()
+    core = TestImage('org.example.Core')
+    kit = TestImage('org.example.Kit', kind='kit', base=core)
+    app = TestImage('org.example.App', kind='app', base=kit, arch='aarch64')
+    env.bundle('app.manifold', [core, kit, app])
+    assert 'neither in the bundle nor in the repository' in import_bundles(repo).rejected['app.manifold']
+
+
+def test_sdk_bases(env):
+    repo = env.repo()
+    platform = TestImage('org.example.Platform', kind='platform')
+    kit = TestImage('org.example.Kit', kind='kit', base=platform)
+    app = TestImage('org.example.App', kind='app', base=kit)
+    env.bundle('app.manifold', [kit, app])
+    import_bundles(repo)
+
+    # an SDK needs the SDK of the layer below it, too; platforms may come from another repository
+    platform_sdk = TestImage('org.example.Platform.Sdk', kind='platform', base=platform, sdk=True)
+    kit_sdk = TestImage('org.example.Kit.Sdk', kind='kit', base=kit, base_sdk=platform_sdk, sdk=True)
+    app_sdk = TestImage('org.example.App.Sdk', kind='app', base=app, base_sdk=kit_sdk, sdk=True)
+    env.bundle('app-sdk.manifold', [app_sdk])
+    assert 'neither in the bundle nor' in import_bundles(repo).rejected['app-sdk.manifold']
+    env.bundle('sdks.manifold', [kit_sdk, app_sdk])
+    assert import_bundles(repo).rejected == {}
+
+    # an SDK builds on exactly one revision of its base, so a new revision of the kit is added,
+    # but the old one stays in the index as long as the SDK of the kit needs it
+    kit2 = TestImage('org.example.Kit', kind='kit', base=platform, revision=2)
+    env.bundle('kit2.manifold', [kit2])
+    assert import_bundles(repo).rejected == {}
+    publish(repo)
+    assert _versions(env.read_index(), 'org.example.Kit') == ['1-2', '1-1']
+
+    # an SDK of a revision we do not have is refused
+    kit3 = TestImage('org.example.Kit', kind='kit', base=platform, revision=3)
+    env.bundle(
+        'kit-sdk3.manifold', [TestImage('org.example.Kit.Sdk', kind='kit', base=kit3, base_sdk=platform_sdk, sdk=True)]
+    )
+    assert 'org.example.Kit 1-3, which is neither' in import_bundles(repo).rejected['kit-sdk3.manifold']
+
+    # and the SDK of the kit can not be removed, as the SDK of the app builds on it
+    with pytest.raises(RepositoryError, match='org.example.App.Sdk 1-1'):
+        remove_images(repo, 'org.example.Kit.Sdk')
+
+    # once the SDKs are rebuilt, in bundles of their own, the old revisions leave the index
+    kit_sdk2 = TestImage('org.example.Kit.Sdk', kind='kit', revision=2, base=kit2, base_sdk=platform_sdk, sdk=True)
+    env.bundle('kit-sdk2.manifold', [kit_sdk2])
+    env.bundle(
+        'app-sdk2.manifold',
+        [TestImage('org.example.App.Sdk', kind='app', revision=2, base=app, base_sdk=kit_sdk2, sdk=True)],
+    )
+    assert import_bundles(repo).rejected == {}
+    publish(repo)
+    index = env.read_index()
+    for component_id in ('org.example.Kit', 'org.example.Kit.Sdk', 'org.example.App.Sdk'):
+        assert _versions(index, component_id) == ['1-2']
+
+
+def test_remove_base(env):
+    repo = env.repo()
+    core = TestImage('org.example.Core')
+    kit = TestImage('org.example.Kit', kind='kit', base=core)
+    env.bundle('app.manifold', [core, kit, TestImage('org.example.App', kind='app', base=kit)])
+    import_bundles(repo)
+
+    # the kit can not go while the app builds on it, the core can, as it may come from elsewhere
+    with pytest.raises(RepositoryError, match='org.example.App 1-1'):
+        remove_images(repo, 'org.example.Kit')
+    assert len(remove_images(repo, 'org.example.Core')) == 1
+    assert len(remove_images(repo, 'org.example.App')) == 1
+    assert len(remove_images(repo, 'org.example.Kit')) == 1
+
+
 def test_local_errors_keep_bundles(env, monkeypatch):
     repo = env.repo()
     path = env.bundle('core.manifold', [TestImage('org.example.Core')])
@@ -304,12 +378,15 @@ def test_revisions(env):
     files = {p.name for p in (env.public_dir / 'pool' / 'org/example/Core').iterdir()}
     assert set(old_files) < files
 
-    # the same revision as a different image, or an older revision, are refused
+    # the same revision as a different image is refused, as clients could not order the two
     env.bundle('core2b.manifold', [TestImage('org.example.Core', revision=2, seed='b')])
+    assert 'as a different image' in import_bundles(repo).rejected['core2b.manifold']
+
+    # an older revision is only added, and the next publication prunes it again
     env.bundle('core1b.manifold', [TestImage('org.example.Core', revision=1, seed='b')])
-    result = import_bundles(repo)
-    assert 'as a different image' in result.rejected['core2b.manifold']
-    assert 'newer revision 2' in result.rejected['core1b.manifold']
+    assert import_bundles(repo).added == ['org.example.Core 1-1 (x86_64)']
+    assert publish(repo).retired == ['org.example.Core 1-1 (x86_64)']
+    assert _versions(env.read_index(), 'org.example.Core') == ['1-2']
 
 
 def test_retention_keeps_bases(env):

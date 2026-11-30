@@ -11,7 +11,8 @@ import os
 from sqlalchemy import select
 
 from manifold_mrepo.db import Image, utcnow
-from manifold_mrepo.repo import Repository
+from manifold_mrepo.repo import Repository, RepositoryError
+from manifold_mrepo.bases import find_dependents
 from manifold_mrepo.versions import newest_first
 from manifold_mrepo.utils.hashing import hash_file
 
@@ -47,6 +48,12 @@ def remove_images(
         if arch is not None:
             query = query.where(Image.architecture == arch)
         images = session.scalars(query).all()
+        active = session.scalars(select(Image).where(Image.removed_at.is_(None))).all()
+        dependents = find_dependents(active, images)
+        if dependents:
+            raise RepositoryError(
+                'Unable to remove the images, {} build on them'.format(', '.join(i.describe() for i in dependents))
+            )
         for image in images:
             image.removed_at = now
             repo.db.mark_dirty(session)

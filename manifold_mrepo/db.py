@@ -75,9 +75,6 @@ class Image(Base):
     # images that build on this one refer to it by this identity, which other images may provide as well
     identity: Mapped[str] = mapped_column(String(64))
     content_hash: Mapped[str] = mapped_column(String(64))
-    # the identity and the content hash of the image this one builds on, if any
-    base_identity: Mapped[str | None] = mapped_column(String(64))
-    base_content_hash: Mapped[str | None] = mapped_column(String(64))
     # the ID of the image in the <bundle type="manifold"/> tag of its catalog data
     bundle_id: Mapped[str]
 
@@ -101,6 +98,10 @@ class Image(Base):
     # when the image was removed from the index; its files stay published for grace-days
     removed_at: Mapped[datetime | None]
 
+    # what the image builds on: its base, and the base SDK of an SDK
+    bases: Mapped[list['ImageBase']] = relationship(
+        back_populates='image', cascade='all, delete-orphan', passive_deletes=True
+    )
     catalog_files: Mapped[list['CatalogFile']] = relationship(
         back_populates='image', cascade='all, delete-orphan', passive_deletes=True
     )
@@ -127,6 +128,24 @@ class Image(Base):
 
     def describe(self) -> str:
         return '{} {}-{} ({})'.format(self.component_id, self.version, self.revision, self.architecture)
+
+
+class ImageBase(Base):
+    """A base that an image builds on, as its manifest names it."""
+
+    __tablename__ = 'image_bases'
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    image_verity_hash: Mapped[str] = mapped_column(ForeignKey('images.verity_hash', ondelete='CASCADE'))
+    component_id: Mapped[str]
+    kind: Mapped[str]
+    version: Mapped[str]
+    revision: Mapped[int]
+    identity: Mapped[str] = mapped_column(String(64))
+    # an exact base, like those of SDKs, has to be of exactly this version and revision
+    exact: Mapped[bool]
+
+    image: Mapped[Image] = relationship(back_populates='bases')
 
 
 class CatalogFile(Base):

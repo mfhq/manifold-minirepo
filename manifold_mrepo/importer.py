@@ -19,8 +19,9 @@ from dataclasses import field, dataclass
 
 from sqlalchemy import select
 
-from manifold_mrepo.db import Image, CatalogFile, utcnow
+from manifold_mrepo.db import Image, ImageBase, CatalogFile, utcnow
 from manifold_mrepo.repo import Repository, RepositoryError
+from manifold_mrepo.bases import BaseFinder, is_checked
 from manifold_mrepo.config import MAIN_CHANNEL
 from manifold_mrepo.layout import pool_location, media_location
 from manifold_mrepo.catalog import CatalogError, ComponentInfo, icon_dir, read_component
@@ -74,6 +75,8 @@ class _IncomingImage:
     image: Manifold.BundleImage
     manifest: Manifold.Manifest
     component: ComponentInfo
+    # what the image builds on, see Image.bases
+    bases: list[ImageBase]
 
     @property
     def verity_hash(self) -> str:
@@ -102,11 +105,6 @@ class _IncomingImage:
     @property
     def kind(self) -> str:
         return Manifold.Component.kind_to_string(self.manifest.get_kind())
-
-    @property
-    def base(self) -> Manifold.BaseInfo | None:
-        """The base of the image, as its manifest names it, or None for a core."""
-        return self.manifest.get_base()
 
     def describe(self) -> str:
         return '{} {}-{} ({})'.format(self.component_id, self.version, self.revision, self.architecture)
@@ -153,7 +151,19 @@ def _read_image(image: Manifold.BundleImage) -> _IncomingImage:
                 '{}: the icon {} is larger than {} MiB'.format(component_id, path, ICON_SIZE_MAX // (1024 * 1024))
             )
 
-    incoming = _IncomingImage(image, manifest, component)
+    bases = [
+        ImageBase(
+            component_id=base.get_id(),
+            kind=Manifold.Component.kind_to_string(base.get_kind()),
+            version=base.get_version(),
+            revision=base.get_revision(),
+            identity=base.get_identity(),
+            exact=base.is_exact(),
+        )
+        for base in (manifest.get_base(), manifest.get_base_sdk())
+        if base is not None
+    ]
+    incoming = _IncomingImage(image, manifest, component, bases)
     expected_bundle_id = '{}/{}/{}'.format(incoming.architecture, incoming.component_id, incoming.version)
     if component.bundle_id != expected_bundle_id:
         raise ImportRejected(
@@ -166,42 +176,26 @@ def _read_image(image: Manifold.BundleImage) -> _IncomingImage:
 
 def _check_bases(session, incoming_images: list[_IncomingImage]) -> None:
     """
-    Check that the base of every image is either in the same bundle or in the main
-    channel of the repository. Like Manifold, we look up bases by their identity.
-    Bases that are cores or platforms are not checked, as they may come from a
-    different repository.
+    Check that the bases of every image are either in the same bundle or in the main
+    channel of the repository, see manifold_mrepo.bases.
     """
-    in_bundle = {incoming.identity for incoming in incoming_images}
+    active = session.scalars(select(Image).where(Image.channel == MAIN_CHANNEL, Image.removed_at.is_(None)))
+    finder = BaseFinder([*active, *incoming_images])
     for incoming in incoming_images:
-        base = incoming.base
-        if base is None or base.get_kind() in (Manifold.ComponentKind.CORE, Manifold.ComponentKind.PLATFORM):
-            continue
-        if base.get_identity() in in_bundle:
-            continue
-        provider = session.scalars(
-            select(Image).where(
-                Image.channel == MAIN_CHANNEL,
-                Image.architecture == incoming.architecture,
-                Image.identity == base.get_identity(),
-                Image.removed_at.is_(None),
-            )
-        ).first()
-        if provider is None:
-            raise MissingBase(
-                '{} builds on the {} {} {}, which is neither in the bundle nor in the repository'.format(
-                    incoming.describe(),
-                    Manifold.Component.kind_to_string(base.get_kind()),
-                    base.get_id(),
-                    base.get_version(),
+        for base in incoming.bases:
+            if is_checked(base) and finder.find(incoming, base) is None:
+                version = '{}-{}'.format(base.version, base.revision) if base.exact else base.version
+                raise MissingBase(
+                    '{} builds on the {} {} {}, which is neither in the bundle nor in the repository'.format(
+                        incoming.describe(), base.kind, base.component_id, version
+                    )
                 )
-            )
 
 
-def _check_against_repository(session, incoming: _IncomingImage) -> list[Image]:
+def _check_against_repository(session, incoming: _IncomingImage) -> None:
     """
     Check that an image does not conflict with the images already in the repository.
-
-    :return: the images of older revisions of the same version, which the image replaces
+    Older images stay, until publish prunes those that nothing needs any more.
     """
 
     # a component ID has the same component kind and SDK flag everywhere in the repository
@@ -217,7 +211,6 @@ def _check_against_repository(session, incoming: _IncomingImage) -> list[Image]:
             '{} is in the repository as a different kind of component already'.format(incoming.component_id)
         )
 
-    replaced = []
     others = session.scalars(
         select(Image).where(
             Image.channel == MAIN_CHANNEL,
@@ -238,17 +231,9 @@ def _check_against_repository(session, incoming: _IncomingImage) -> list[Image]:
                     incoming.component_id, other.version, incoming.version
                 )
             )
+        # and they can not order two images of the same version and revision either
         if other.revision == incoming.revision:
             raise ImportRejected('{} is in the repository already, as a different image'.format(incoming.describe()))
-        if other.revision > incoming.revision:
-            raise ImportRejected(
-                'The repository has the newer revision {} of {} {} already'.format(
-                    other.revision, incoming.component_id, incoming.version
-                )
-            )
-        replaced.append(other)
-
-    return replaced
 
 
 def _check_same_image(repo: Repository, existing: Image, incoming: _IncomingImage) -> None:
@@ -399,7 +384,7 @@ def _import_bundle(repo: Repository, path: Path, keys: Manifold.TrustedKeys | No
         _check_bases(session, incoming_images)
 
         for incoming in incoming_images:
-            replaced = _check_against_repository(session, incoming)
+            _check_against_repository(session, incoming)
             existing = session.get(Image, incoming.verity_hash)
             if existing is not None:
                 _check_same_image(repo, existing, incoming)
@@ -422,8 +407,7 @@ def _import_bundle(repo: Repository, path: Path, keys: Manifold.TrustedKeys | No
                         revision=incoming.revision,
                         identity=incoming.identity,
                         content_hash=incoming.manifest.get_content_hash(),
-                        base_identity=incoming.base.get_identity() if incoming.base else None,
-                        base_content_hash=incoming.base.get_content_hash() if incoming.base else None,
+                        bases=incoming.bases,
                         bundle_id=incoming.component.bundle_id,
                         component_xml=incoming.component.element,
                         added_at=now,
@@ -431,9 +415,6 @@ def _import_bundle(repo: Repository, path: Path, keys: Manifold.TrustedKeys | No
                     )
                 )
 
-            for old in replaced:
-                log.info('%s replaces revision %s', incoming.describe(), old.revision)
-                old.removed_at = now
             repo.db.mark_dirty(session)
             added.append(incoming.describe())
 
