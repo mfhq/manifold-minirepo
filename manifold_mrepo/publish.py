@@ -285,9 +285,16 @@ class _TreeBuilder:
 
 def _swap_into_place(staging_dir: Path, public_dir: Path) -> None:
     if public_dir.exists():
-        exchange_paths(staging_dir, public_dir)
-        # the staging directory holds the old tree now
-        shutil.rmtree(staging_dir)
+        try:
+            exchange_paths(staging_dir, public_dir)
+        except OSError as e:
+            raise RepositoryError(
+                'Unable to replace {}: {}. Its filesystem has to support swapping directories with '
+                'renameat2(), which NFS and CIFS do not.'.format(public_dir, e.strerror)
+            )
+        # the staging directory holds the old tree now; the new tree is published already, so
+        # we do not fail over what is left of the old one, the next publication removes it
+        shutil.rmtree(staging_dir, ignore_errors=True)
     else:
         public_dir.parent.mkdir(parents=True, exist_ok=True)
         os.rename(staging_dir, public_dir)

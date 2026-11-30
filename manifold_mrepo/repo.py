@@ -53,12 +53,19 @@ class Repository:
         return self.config.public_dir / location
 
     def check_public_dir(self) -> None:
-        """Check that the public tree is not a mount point, so we can rename files into it and replace it as a whole."""
-        if os.path.ismount(self.config.public_dir):
+        """
+        Check that the public tree is a plain directory, and not a mount point or a symbolic link,
+        so we can rename files into it and replace it as a whole.
+        """
+        public_dir = self.config.public_dir
+        if public_dir.is_symlink():
             raise RepositoryError(
-                '{} is a mount point, which we can not replace. Use a directory below it.'.format(
-                    self.config.public_dir
-                )
+                '{} is a symbolic link, which we would replace instead of the tree it points to. '
+                'Use the path of that tree.'.format(public_dir)
+            )
+        if os.path.ismount(public_dir):
+            raise RepositoryError(
+                '{} is a mount point, which we can not replace. Use a directory below it.'.format(public_dir)
             )
 
     @contextmanager

@@ -324,6 +324,30 @@ def test_external_images(env, https_dir, caplog):
         assert find_pending_uploads(repo, session) == []
 
 
+def test_public_dir_checks(env):
+    from manifold_mrepo.config import ConfigError, load_config
+
+    # we replace the public tree as a whole, so nothing else can be in it
+    for paths in (
+        'database = "public/mrepo.sqlite"\n',
+        'incoming = "public/incoming"\n',
+        'public = "."\n',
+        'public = "../{}"\n'.format(env.dir.name),
+    ):
+        path = env.write_config('[paths]\n' + paths)
+        with pytest.raises(ConfigError, match='can not be in the public tree'):
+            load_config(path)
+
+    # and not a symbolic link, which we would replace instead of the tree it points to
+    target = env.dir / 'srv'
+    target.mkdir()
+    env.public_dir.symlink_to(target)
+    env.write_config()
+    repo = env.repo()
+    with pytest.raises(RepositoryError, match='symbolic link'):
+        publish(repo)
+
+
 def test_external_files(env, https_dir):
     base_url = https_dir.url
     env.write_config('[channels.main]\nimage-url-prefix = "{}"\n'.format(base_url))
@@ -408,10 +432,35 @@ def test_config_errors(env):
             load_config(path)
 
     # the repository URL has to be https, as clients only download over https
-    for url in ('ftp://example.org', 'http://example.org'):
+    def plain_config(repo_id: str = 'test', summary: str = 'Test', url: str = 'https://example.org'):
         path = env.dir / 'plain.toml'
-        path.write_text('[repository]\nid = "test"\nsummary = "Test"\nurl = "{}"\nsigning-key = "key"\n'.format(url))
+        path.write_text(
+            '[repository]\nid = {}\nsummary = {}\nurl = "{}"\nsigning-key = "key"\n'.format(
+                json.dumps(repo_id), json.dumps(summary), url
+            )
+        )
+        return path
+
+    load_config(plain_config())
+    load_config(plain_config(summary='Images\u00a0for tests'))
+    for path in (
+        plain_config(url='ftp://example.org'),
+        plain_config(url='http://example.org'),
+        # clients refuse these IDs and texts as well
+        plain_config(repo_id='test\n'),
+        plain_config(repo_id='manifold-local-test'),
+        plain_config(summary='Images\tfor tests'),
+        plain_config(summary='\u202eImages'),
+        plain_config(summary='x' * 513),
+    ):
         with pytest.raises(ConfigError):
+            load_config(path)
+
+    # a section that is not a table is an error, too
+    for text in ('repository = "x"\n', '[channels]\nmain = 1\n'):
+        path = plain_config()
+        path.write_text(text if text.startswith('repository') else path.read_text() + text)
+        with pytest.raises(ConfigError, match='must be a table'):
             load_config(path)
 
     # a key path is relative to the configuration file
