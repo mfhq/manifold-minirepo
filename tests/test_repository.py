@@ -177,16 +177,115 @@ def test_catalog_files(env):
     location2 = _icon_location(env, '64x64/org.example.App.jxl')
     assert re.fullmatch(r'main/x86_64/media/org/example/App/[0-9a-f]{32}/icons/64x64/org\.example\.App\.jxl', location2)
 
-    # a published file never changes, so the first screenshot at a path stays there
+    # both versions share their screenshot
     screenshot = env.public_dir / 'main' / ARCH / 'media' / 'org.example.App' / 'screenshot.jxl'
-    assert screenshot.read_bytes() == JXL_DATA + b'one'
+    assert screenshot.read_bytes() == JXL_DATA
     assert check_files(repo) == []
+
+    # a published file never changes, so a different screenshot at the same path is refused
+    other = JXL_DATA + b'other'
+    env.bundle('app3.manifold', [TestImage('org.example.App', kind='app', version='3', base=core, screenshot=other)])
+    assert 'has a different file at' in import_bundles(repo).rejected['app3.manifold']
+    assert screenshot.read_bytes() == JXL_DATA
 
     # the files of an older version stay as well, so it can become the newest version again
     remove_images(repo, 'org.example.App', '2')
     publish(repo)
     location1 = _icon_location(env, '64x64/org.example.App.jxl')
     assert location1 != location2
+
+
+def test_files_of_rejected_bundles(env):
+    core = TestImage('org.example.Core')
+    env.bundle('core.manifold', [core])
+    repo = env.repo()
+    import_bundles(repo)
+    publish(repo)
+
+    # the files of the app stay in the public tree when the other image of its bundle is refused
+    bad = TestImage('org.example.App', kind='app', base=core, seed='bad', screenshot=JXL_DATA + b'bad')
+    env.bundle('bad.manifold', [bad, TestImage('org.example.Core', seed='other')])
+    assert 'bad.manifold' in import_bundles(repo).rejected
+
+    # but no image has them, so a later bundle replaces them
+    env.bundle('good.manifold', [TestImage('org.example.App', kind='app', base=core, screenshot=JXL_DATA + b'good')])
+    assert import_bundles(repo).rejected == {}
+    publish(repo)
+    screenshot = env.public_dir / 'main' / ARCH / 'media' / 'org.example.App' / 'screenshot.jxl'
+    assert screenshot.read_bytes() == JXL_DATA + b'good'
+    assert check_files(repo) == []
+
+
+class _SameDataImage(TestImage):
+    """An image whose data does not change with its revision."""
+
+    def data(self) -> bytes:
+        return TestImage(self.component_id, version=self.version).data()
+
+
+def test_same_image_with_other_metadata(env):
+    repo = env.repo()
+    env.bundle('core1.manifold', [_SameDataImage('org.example.Core', revision=1)])
+    import_bundles(repo)
+
+    # the same bundle again is fine, there is nothing to add
+    env.bundle('again.manifold', [_SameDataImage('org.example.Core', revision=1)])
+    result = import_bundles(repo)
+    assert result.rejected == {} and result.added == []
+
+    # but the image can not come with a different manifest, as we keep the one we have
+    env.bundle('core2.manifold', [_SameDataImage('org.example.Core', revision=2)])
+    assert 'different manifest' in import_bundles(repo).rejected['core2.manifold']
+
+
+def test_invalid_images(env):
+    repo = env.repo()
+    base = TestImage('org.example.Base')
+    for name, images in (
+        # clients refuse pool locations with empty parts
+        ('dots.manifold', [TestImage('org.example..Core')]),
+        ('end.manifold', [TestImage('org.example.Core.')]),
+        # and an icon index with large icons
+        ('icon.manifold', [base, TestImage('org.example.App', kind='app', base=base, icon=JXL_DATA + bytes(2 << 20))]),
+    ):
+        env.bundle(name, images)
+    result = import_bundles(repo)
+    assert 'empty part' in result.rejected['dots.manifold']
+    assert 'empty part' in result.rejected['end.manifold']
+    assert 'larger than 2 MiB' in result.rejected['icon.manifold']
+
+    # clients can not order two versions that compare as the same
+    env.bundle('core.manifold', [TestImage('org.example.Core', version='1.0')])
+    env.bundle('core2.manifold', [TestImage('org.example.Core', version='1.00')])
+    result = import_bundles(repo)
+    assert 'core.manifold' not in result.rejected
+    assert 'same version as 1.00' in result.rejected['core2.manifold']
+
+
+def test_local_errors_keep_bundles(env, monkeypatch):
+    repo = env.repo()
+    path = env.bundle('core.manifold', [TestImage('org.example.Core')])
+
+    def fail(*args):
+        raise GLib.Error.new_literal(Manifold.error_quark(), 'No space left on device', int(Manifold.Error.FAILED))
+
+    # an error of ours does not reject the bundle, it stays in the queue
+    monkeypatch.setattr(Manifold, 'zchunk_write_image', fail)
+    with pytest.raises(GLib.Error, match='No space left'):
+        import_bundles(repo)
+    assert path.exists()
+
+    # update publishes anyway, so the root index is renewed
+    from click.testing import CliRunner
+
+    from manifold_mrepo.cli import cli
+
+    result = CliRunner().invoke(cli, ['-c', str(env.dir / 'manifold-repo.toml'), 'update'])
+    assert result.exit_code != 0 and 'No space left' in result.output
+    assert env.read_root_index()['channels']['main']['architectures'] == {}
+
+    monkeypatch.undo()
+    assert import_bundles(repo).added == ['org.example.Core 1-1 (x86_64)']
 
 
 def test_revisions(env):

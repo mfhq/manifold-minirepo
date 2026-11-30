@@ -11,6 +11,8 @@ moved to `rejected/`, next to a `.reason` file with the rejection reason.
 """
 
 import os
+import re
+import shutil
 import logging
 from pathlib import Path
 from dataclasses import field, dataclass
@@ -18,12 +20,17 @@ from dataclasses import field, dataclass
 from sqlalchemy import select
 
 from manifold_mrepo.db import Image, CatalogFile, utcnow
-from manifold_mrepo.repo import Repository
+from manifold_mrepo.repo import Repository, RepositoryError
 from manifold_mrepo.config import MAIN_CHANNEL
 from manifold_mrepo.layout import pool_location, media_location
 from manifold_mrepo.catalog import CatalogError, ComponentInfo, icon_dir, read_component
-from manifold_mrepo.bindings import GLib, Manifold
-from manifold_mrepo.utils.files import write_file, zstd_compress, move_into_place
+from manifold_mrepo.bindings import GLib, Manifold, AppStream
+from manifold_mrepo.utils.files import (
+    write_file,
+    zstd_compress,
+    move_into_place,
+    zstd_decompress,
+)
 from manifold_mrepo.utils.hashing import FileHashes, hash_file, hash_bytes
 
 log = logging.getLogger(__name__)
@@ -31,6 +38,13 @@ log = logging.getLogger(__name__)
 BUNDLE_SUFFIX = '.manifold'
 REJECTED_DIR = 'rejected'
 REASON_SUFFIX = '.reason'
+
+# clients refuse an icon index with larger icons, or with other icon paths
+ICON_SIZE_MAX = 2 * 1024 * 1024
+_ICON_PATH_RE = re.compile(r'[1-9][0-9]{0,4}x[1-9][0-9]{0,4}(@[2-9])?/[A-Za-z0-9_][A-Za-z0-9._-]{0,254}')
+
+# the errors of libmanifold that mean that a bundle is broken, and not that we failed to write its files
+_BUNDLE_ERRORS = (Manifold.Error.INVALID_BUNDLE, Manifold.Error.VERIFICATION_FAILED, Manifold.Error.NOT_FOUND)
 
 
 class ImportRejected(Exception):
@@ -110,12 +124,34 @@ def find_incoming_bundles(repo: Repository) -> list[Path]:
     )
 
 
+def _bundle_error(e: GLib.Error) -> str:
+    """
+    The message of an error of libmanifold about a broken bundle. Any other error,
+    like a full disk, is raised again, so the bundle is not rejected and stays queued.
+    """
+    if not any(e.matches(Manifold.error_quark(), code) for code in _BUNDLE_ERRORS):
+        raise e
+    return e.message
+
+
 def _read_image(image: Manifold.BundleImage) -> _IncomingImage:
     manifest = image.get_manifest()
+    component_id = manifest.get_component_id()
+    # the parts of a component ID become directories of the pool, which clients refuse if they are empty
+    if '' in component_id.split('.'):
+        raise ImportRejected('The component ID {} has an empty part between its dots'.format(component_id))
     try:
         component = read_component(image.get_catalog().get_data().decode('utf-8'))
     except CatalogError as e:
-        raise ImportRejected('{}: {}'.format(manifest.get_component_id(), e))
+        raise ImportRejected('{}: {}'.format(component_id, e))
+
+    for path, data in image.get_icons().items():
+        if not _ICON_PATH_RE.fullmatch(path):
+            raise ImportRejected('{}: clients do not accept the icon {}'.format(component_id, path))
+        if data.get_size() > ICON_SIZE_MAX:
+            raise ImportRejected(
+                '{}: the icon {} is larger than {} MiB'.format(component_id, path, ICON_SIZE_MAX // (1024 * 1024))
+            )
 
     incoming = _IncomingImage(image, manifest, component)
     expected_bundle_id = '{}/{}/{}'.format(incoming.architecture, incoming.component_id, incoming.version)
@@ -182,17 +218,26 @@ def _check_against_repository(session, incoming: _IncomingImage) -> list[Image]:
         )
 
     replaced = []
-    same_version = session.scalars(
+    others = session.scalars(
         select(Image).where(
             Image.channel == MAIN_CHANNEL,
             Image.architecture == incoming.architecture,
             Image.component_id == incoming.component_id,
-            Image.version == incoming.version,
             Image.removed_at.is_(None),
             Image.verity_hash != incoming.verity_hash,
         )
     ).all()
-    for other in same_version:
+    for other in others:
+        # we compare versions like clients do, so "1.0" and "1.00" are the same version
+        if AppStream.vercmp_simple(other.version, incoming.version) != 0:
+            continue
+        if other.version != incoming.version:
+            # clients refuse an index with two versions that they can not order
+            raise ImportRejected(
+                'The repository has {} {} already, which is the same version as {}'.format(
+                    incoming.component_id, other.version, incoming.version
+                )
+            )
         if other.revision == incoming.revision:
             raise ImportRejected('{} is in the repository already, as a different image'.format(incoming.describe()))
         if other.revision > incoming.revision:
@@ -206,23 +251,48 @@ def _check_against_repository(session, incoming: _IncomingImage) -> list[Image]:
     return replaced
 
 
-def _store_file(repo: Repository, tmp_path: Path, location: str) -> FileHashes:
+def _check_same_image(repo: Repository, existing: Image, incoming: _IncomingImage) -> None:
+    """
+    Check that an image we have already comes with the same manifest, as we never
+    change the files of an image. Its catalog data may differ, we keep the one we have.
+    """
+    path = repo.public_path(existing.manifest_location)
+    try:
+        manifest = zstd_decompress(path.read_bytes())
+    except FileNotFoundError:
+        raise RepositoryError('{} is missing from the public tree'.format(path))
+    if manifest != incoming.manifest.get_data().get_data():
+        raise ImportRejected(
+            '{} is the same image as {} in the repository, but has a different manifest'.format(
+                incoming.describe(), existing.describe()
+            )
+        )
+
+
+def _store_file(repo: Repository, session, tmp_path: Path, location: str) -> FileHashes:
     """
     Move an icon or media file to its location in the public tree.
 
-    Published files never change, so if the file exists already, we drop the
-    temporary file and return the hashes of the existing one.
+    Images can share these files, but a published file never changes, so we refuse
+    a different file at a location that an image of the repository uses already. A
+    file that no image uses is left over from a rejected bundle, and is replaced.
     """
     path = repo.public_path(location)
-    if path.exists():
-        tmp_path.unlink()
-        return hash_file(path)
     hashes = hash_file(tmp_path)
+    if path.exists():
+        if hash_file(path) == hashes:
+            tmp_path.unlink()
+            return hashes
+        owner = session.scalars(select(CatalogFile).where(CatalogFile.location == location)).first()
+        if owner is not None:
+            raise ImportRejected(
+                '{} has a different file at {} already, which can not change'.format(owner.image.describe(), location)
+            )
     move_into_place(tmp_path, path)
     return hashes
 
 
-def _store_image(repo: Repository, bundle: Manifold.Bundle, incoming: _IncomingImage) -> dict:
+def _store_image(repo: Repository, session, bundle: Manifold.Bundle, incoming: _IncomingImage) -> dict:
     """
     Put the files of an image into the public tree: the image as a zchunk file and
     its manifest go into the pool, its icons and screenshot media into the media
@@ -255,7 +325,7 @@ def _store_image(repo: Repository, bundle: Manifold.Bundle, incoming: _IncomingI
             os.close(zck_fd)
     except GLib.Error as e:
         zck_tmp_path.unlink(missing_ok=True)
-        raise ImportRejected('{}: {}'.format(image_file, e.message))
+        raise ImportRejected('{}: {}'.format(image_file, _bundle_error(e)))
     finally:
         os.close(raw_fd)
         raw_path.unlink(missing_ok=True)
@@ -279,7 +349,7 @@ def _store_image(repo: Repository, bundle: Manifold.Bundle, incoming: _IncomingI
         icon_tmp_path = repo.tmp_dir / ('icon-' + verity_hash)
         write_file(icon_tmp_path, data)
         location = media_location(MAIN_CHANNEL, arch, '{}/{}'.format(icons_dir, path))
-        hashes = _store_file(repo, icon_tmp_path, location)
+        hashes = _store_file(repo, session, icon_tmp_path, location)
         catalog_files.append(CatalogFile(kind='icon', path=path, location=location, **hashes.to_entry()))
 
     for path in incoming.component.media_paths:
@@ -289,11 +359,11 @@ def _store_image(repo: Repository, bundle: Manifold.Bundle, incoming: _IncomingI
             bundle.copy_media_file(path, fd)
             os.fsync(fd)
         except GLib.Error as e:
-            raise ImportRejected('{}: {}'.format(path, e.message))
+            raise ImportRejected('{}: {}'.format(path, _bundle_error(e)))
         finally:
             os.close(fd)
         location = media_location(MAIN_CHANNEL, arch, path)
-        hashes = _store_file(repo, media_tmp_path, location)
+        hashes = _store_file(repo, session, media_tmp_path, location)
         catalog_files.append(CatalogFile(kind='media', path=path, location=location, **hashes.to_entry()))
 
     return dict(
@@ -331,15 +401,15 @@ def _import_bundle(repo: Repository, path: Path, keys: Manifold.TrustedKeys | No
         for incoming in incoming_images:
             replaced = _check_against_repository(session, incoming)
             existing = session.get(Image, incoming.verity_hash)
-            if existing is not None and existing.is_active:
-                log.info('%s is in the repository already', incoming.describe())
-                continue
-
             if existing is not None:
+                _check_same_image(repo, existing, incoming)
+                if existing.is_active:
+                    log.info('%s is in the repository already', incoming.describe())
+                    continue
                 # a removed image is added again, its files are still in the public tree
                 existing.removed_at = None
             else:
-                stored = _store_image(repo, bundle, incoming)
+                stored = _store_image(repo, session, bundle, incoming)
                 session.add(
                     Image(
                         verity_hash=incoming.verity_hash,
@@ -376,7 +446,8 @@ def _consume(repo: Repository, path: Path) -> None:
         path.unlink()
         return
     processed_dir.mkdir(parents=True, exist_ok=True)
-    os.replace(path, processed_dir / path.name)
+    # the processed directory may be on a different filesystem
+    shutil.move(path, processed_dir / path.name)
 
 
 def _reject(repo: Repository, path: Path, reason: str) -> None:

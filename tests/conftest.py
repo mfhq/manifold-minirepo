@@ -50,6 +50,14 @@ class TestImage:
     base: 'TestImage | None' = None
     # a different seed makes a different image with the same metadata
     seed: str = ''
+    arch: str = ARCH
+    # the icon of an app, which is made from the seed if it is not given
+    icon: bytes | None = None
+    # the screenshot of an app, which different versions can share
+    screenshot: bytes = JXL_DATA
+    # an SDK builds on exactly its base, and on the SDK of the layer below it
+    sdk: bool = False
+    base_sdk: 'TestImage | None' = None
 
     @property
     def content_hash(self) -> str:
@@ -72,8 +80,8 @@ class TestImage:
             'kind': self.kind,
             'version': self.version,
             'revision': self.revision,
-            'architecture': ARCH,
-            'sdk': False,
+            'architecture': self.arch,
+            'sdk': self.sdk,
             'identity': fake_hash('identity:' + self.component_id),
             'content-hash': self.content_hash,
             'base': None,
@@ -87,15 +95,16 @@ class TestImage:
                 'hash-offset': 8 * BLOCK_SIZE,
             },
         }
-        if self.base is not None:
-            manifest['base'] = {
-                'component': self.base.component_id,
-                'kind': self.base.kind,
-                'version': self.base.version,
-                'revision': self.base.revision,
-                'identity': fake_hash('identity:' + self.base.component_id),
-                'content-hash': self.base.content_hash,
-            }
+        for key, base in (('base', self.base), ('base-sdk', self.base_sdk)):
+            if base is not None:
+                manifest[key] = {
+                    'component': base.component_id,
+                    'kind': base.kind,
+                    'version': base.version,
+                    'revision': base.revision,
+                    'identity': fake_hash('identity:' + base.component_id),
+                    'content-hash': base.content_hash,
+                }
         if self.kind == 'app':
             manifest['app'] = {'command': 'app'}
         return (json.dumps(manifest, indent=2) + '\n').encode()
@@ -118,7 +127,9 @@ class TestImage:
                 '<component type="{}"><id>{}</id><name>{}</name><summary>A test component</summary>'
                 '<bundle type="manifold">{}/{}/{}</bundle>{}</component></components>\n'
             )
-            .format(component_type, self.component_id, self.component_id, ARCH, self.component_id, self.version, extra)
+            .format(
+                component_type, self.component_id, self.component_id, self.arch, self.component_id, self.version, extra
+            )
             .encode()
         )
 
@@ -181,9 +192,10 @@ class Env:
             raw_path.write_bytes(data)
             writer.add_image(str(raw_path), GLib.Bytes.new(image.manifest(data)), GLib.Bytes.new(image.catalog()))
             if image.kind == 'app':
-                (icons_dir / (image.component_id + '.jxl')).write_bytes(JXL_DATA + image.seed.encode())
+                icon = image.icon if image.icon is not None else JXL_DATA + image.seed.encode()
+                (icons_dir / (image.component_id + '.jxl')).write_bytes(icon)
                 (media_dir / image.component_id).mkdir()
-                (media_dir / image.component_id / 'screenshot.jxl').write_bytes(JXL_DATA + image.seed.encode())
+                (media_dir / image.component_id / 'screenshot.jxl').write_bytes(image.screenshot)
         writer.add_catalog_assets(str(work / 'icons'), str(media_dir))
         signer = Manifold.Signer.new_for_key_file(str(key or self.uploader_key)) if signed else None
         writer.finish(signer)

@@ -122,7 +122,12 @@ def update(state: _CmdContext, force: bool):
     """Import incoming bundles, then publish."""
     repo = state.repo
     with repo.lock():
-        ok = _do_import(repo, [])
+        try:
+            ok = _do_import(repo, [])
+        except click.ClickException as e:
+            # an error of ours, like a full disk, stops the import, but the root index still has to be renewed
+            e.show()
+            ok = False
         _do_publish(repo, force, False)
     if not ok:
         sys.exit(1)
