@@ -146,7 +146,7 @@ class Env:
         return path
 
     def write_config(self, extra: str = '', repository: str = '', signing_key: str | None = 'keys/repo') -> Path:
-        path = self.dir / 'mrepo.toml'
+        path = self.dir / 'manifold-repo.toml'
         path.write_text(
             '[repository]\n'
             'id = "test"\n'
@@ -160,7 +160,7 @@ class Env:
         return path
 
     def repo(self) -> Repository:
-        repo = Repository(load_config(self.dir / 'mrepo.toml'))
+        repo = Repository(load_config(self.dir / 'manifold-repo.toml'))
         self._repos.append(repo)
         return repo
 
