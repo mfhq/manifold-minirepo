@@ -162,7 +162,7 @@ def _external_images(repo: Repository, session, *, pending: bool) -> list[Extern
     return found
 
 
-def find_pending_uploads(repo: Repository, session) -> list[ExternalImage]:
+def find_pending_artifacts(repo: Repository, session) -> list[ExternalImage]:
     """
     Find the active images of channels with an image URL prefix that were not found
     at their URL yet, leaving out those that the next publication prunes.

@@ -109,7 +109,7 @@ def import_cmd(state: _CmdContext, bundles: tuple[Path, ...]):
 @click.option('--recheck-external', is_flag=True, help='Check again which images are found at their external URL.')
 @click.pass_obj
 def publish(state: _CmdContext, force: bool, recheck_external: bool):
-    """Publish the repository if anything changed, or if the root index has to be renewed."""
+    """Publish the repository and refresh metadata."""
     repo = state.repo
     with repo.lock():
         _do_publish(repo, force, recheck_external)
@@ -156,7 +156,7 @@ def list_cmd(state: _CmdContext, component: str | None, arch: str | None):
 @click.option('--arch', help='Only remove images of this architecture.')
 @click.pass_obj
 def remove(state: _CmdContext, component: str, version: str | None, arch: str | None):
-    """Remove a component from the index, or only one of its versions."""
+    """Remove a component from the index."""
     repo = state.repo
     from manifold_mrepo.manage import remove_images
 
@@ -168,22 +168,22 @@ def remove(state: _CmdContext, component: str, version: str | None, arch: str | 
         click.echo('Removed {}'.format(image.describe()))
 
 
-@cli.command('pending-uploads')
+@cli.command('list-external-pending')
 @click.option(
     '--link-to',
     type=click.Path(path_type=Path, file_okay=False),
     help='Link the images to this directory, under the names they have to be uploaded as.',
 )
 @click.pass_obj
-def pending_uploads(state: _CmdContext, link_to: Path | None):
-    """List the images that are not found at their external URL yet."""
+def list_external_pending(state: _CmdContext, link_to: Path | None):
+    """List missing external artifact uploads."""
     repo = state.repo
-    from manifold_mrepo.external import find_pending_uploads
+    from manifold_mrepo.external import find_pending_artifacts
     from manifold_mrepo.utils.files import link_or_copy
 
     missing = False
     with repo.lock(), repo.db.session() as session:
-        pending = _run(find_pending_uploads, repo, session)
+        pending = _run(find_pending_artifacts, repo, session)
         for upload in pending:
             click.echo('{}\t{}'.format(upload.image.zck_name, upload.url))
             if not upload.path.exists():
@@ -203,9 +203,9 @@ def pending_uploads(state: _CmdContext, link_to: Path | None):
         sys.exit(1)
 
 
-@cli.command('external-files')
+@cli.command('list-external')
 @click.pass_obj
-def external_files(state: _CmdContext):
+def list_external_artifacts(state: _CmdContext):
     """List the images still needed at their external URL. Any other file there can be deleted."""
     repo = state.repo
     from manifold_mrepo.external import find_external_files
@@ -218,7 +218,7 @@ def external_files(state: _CmdContext):
 @cli.command()
 @click.pass_obj
 def check(state: _CmdContext):
-    """Check the files in the public tree against the database."""
+    """Validate integrity of repo files."""
     repo = state.repo
     from manifold_mrepo.manage import check_files
 
