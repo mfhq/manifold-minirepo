@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from sqlalchemy import select
 
 from manifold_mrepo import __version__
-from manifold_mrepo.db import Image, utcnow
+from manifold_mrepo.db import Image
 from manifold_mrepo.repo import Repository
 from manifold_mrepo.bindings import GLib, Manifold
 
@@ -96,7 +96,6 @@ def check_external_images(repo: Repository, session, *, recheck: bool = False) -
     URL there. An image that was found at its current URL is not checked again,
     unless recheck is set.
     """
-    now = utcnow()
     for channel in repo.config.channels.values():
         if channel.image_url_prefix is None:
             continue
@@ -109,7 +108,6 @@ def check_external_images(repo: Repository, session, *, recheck: bool = False) -
             if found:
                 log.info('Found %s at %s', image.zck_name, url)
             image.external_url = url if found else None
-            image.external_checked_at = now
 
 
 @dataclass

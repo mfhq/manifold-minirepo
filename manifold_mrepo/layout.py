@@ -36,7 +36,6 @@ def arch_location(channel: str, arch: str) -> str:
     return '{}/{}'.format(channel, arch)
 
 
-def media_location(channel: str, arch: str, path: str = '') -> str:
-    """The location of the media directory of a catalog, or of a file below it."""
-    location = '{}/media'.format(arch_location(channel, arch))
-    return '{}/{}'.format(location, path) if path else location
+def media_location(channel: str, arch: str, path: str) -> str:
+    """The location of a file in the media directory of a catalog."""
+    return '{}/media/{}'.format(arch_location(channel, arch), path)

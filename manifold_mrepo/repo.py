@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import os
+import fcntl
 import shutil
 import logging
 from pathlib import Path
@@ -11,7 +12,6 @@ from contextlib import contextmanager
 from manifold_mrepo.db import Database
 from manifold_mrepo.config import SIGNING_KEY_ENV, Config
 from manifold_mrepo.bindings import GLib, Manifold
-from manifold_mrepo.utils.lock import process_file_lock
 
 log = logging.getLogger(__name__)
 
@@ -41,7 +41,6 @@ class Repository:
         os.environ['TMPDIR'] = str(self.tmp_dir)
 
         self.db = Database(config.database)
-        self._trusted_keys = None
 
     @property
     def tmp_dir(self) -> Path:
@@ -66,8 +65,17 @@ class Repository:
     def lock(self):
         """Hold the lock of the repository, so no other process changes it at the same time."""
         database = self.config.database
-        with process_file_lock(database.with_name(database.name + '.lock')):
+        fd = os.open(database.with_name(database.name + '.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        try:
+            try:
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                log.info('Waiting for another process to finish its work on this repository.')
+                fcntl.lockf(fd, fcntl.LOCK_EX)
             yield
+        finally:
+            # closing the file releases the lock
+            os.close(fd)
 
     def clear_tmp(self) -> None:
         """Remove everything from the temporary directory, like what an interrupted run left behind."""
@@ -76,19 +84,17 @@ class Repository:
 
     def trusted_keys(self) -> Manifold.TrustedKeys:
         """The keys that may sign the bundles we import."""
-        if self._trusted_keys is None:
-            keys = Manifold.TrustedKeys.new()
-            try:
-                keys.add_dir(str(self.config.trusted_keys_dir))
-            except GLib.Error as e:
-                raise RepositoryError('Unable to load the trusted keys: {}'.format(e.message))
-            if keys.is_empty():
-                raise RepositoryError(
-                    'No key is trusted to sign bundles: {} holds no *.pub files. Add the public keys of the '
-                    'uploaders there, or set verify-signatures = false in [trust].'.format(self.config.trusted_keys_dir)
-                )
-            self._trusted_keys = keys
-        return self._trusted_keys
+        keys = Manifold.TrustedKeys.new()
+        try:
+            keys.add_dir(str(self.config.trusted_keys_dir))
+        except GLib.Error as e:
+            raise RepositoryError('Unable to load the trusted keys: {}'.format(e.message))
+        if keys.is_empty():
+            raise RepositoryError(
+                'No key is trusted to sign bundles: {} holds no *.pub files. Add the public keys of the '
+                'uploaders there, or set verify-signatures = false in [trust].'.format(self.config.trusted_keys_dir)
+            )
+        return keys
 
     def signer(self) -> Manifold.Signer:
         """The signer of the root index: the private key in $MREPO_SIGNING_KEY if it is set, or else signing-key."""

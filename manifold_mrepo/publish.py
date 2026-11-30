@@ -38,12 +38,7 @@ from manifold_mrepo.catalog import build_catalog
 from manifold_mrepo.bindings import GLib, Manifold
 from manifold_mrepo.external import check_external_images
 from manifold_mrepo.versions import newest_first
-from manifold_mrepo.utils.files import (
-    write_file,
-    link_or_copy,
-    zstd_compress,
-    zstd_decompress,
-)
+from manifold_mrepo.utils.files import write_file, link_or_copy, zstd_compress
 from manifold_mrepo.utils.sshsig import SignatureError, public_key_of_signature
 from manifold_mrepo.utils.hashing import hash_bytes
 from manifold_mrepo.utils.renameat2 import exchange_paths
@@ -137,18 +132,6 @@ def _publish_needed(repo: Repository, session, now: datetime) -> bool:
     # the files of removed images leave the tree once their grace period is over
     expired = session.scalars(select(Image).where(Image.removed_at <= _expired_before(repo, now))).first()
     return expired is not None
-
-
-def _published_serial(public_dir: Path) -> int:
-    """The serial of the root index that is published now, which may be newer than our records."""
-    path = public_dir / ROOT_INDEX_NAME
-    if not path.exists():
-        return 0
-    try:
-        return int(json.loads(zstd_decompress(path.read_bytes()))['serial'])
-    except Exception as e:
-        log.warning('Unable to read the serial of %s: %s', path, e)
-        return 0
 
 
 class _TreeBuilder:
@@ -345,8 +328,7 @@ def publish(repo: Repository, *, force: bool = False, recheck_external: bool = F
 
         signer = repo.signer()
         state = session.get(PublishState, PUBLISH_STATE_ID)
-        previous = max(state.serial if state is not None else 0, _published_serial(public_dir))
-        serial = max(previous + 1, int(now.timestamp()))
+        serial = max((state.serial if state is not None else 0) + 1, int(now.timestamp()))
         valid_until = now + timedelta(days=config.valid_days)
         shutil.rmtree(staging_dir, ignore_errors=True)
         staging_dir.mkdir(parents=True)

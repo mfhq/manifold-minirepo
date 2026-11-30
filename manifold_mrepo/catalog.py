@@ -35,7 +35,6 @@ class CatalogError(Exception):
 class ComponentInfo:
     """The component of an image, as read by read_component()."""
 
-    component_id: str
     bundle_id: str
     # paths of the screenshot images and videos, relative to the media directory
     media_paths: list[str]
@@ -83,7 +82,7 @@ def read_component(component_xml: str) -> ComponentInfo:
         if item.get_url() not in media_paths:
             media_paths.append(item.get_url())
 
-    return ComponentInfo(component.get_id(), bundle.get_id(), media_paths, _component_element(mdata))
+    return ComponentInfo(bundle.get_id(), media_paths, _component_element(mdata))
 
 
 def _component_element(mdata: AppStream.Metadata) -> str:

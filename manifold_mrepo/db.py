@@ -59,21 +59,6 @@ class Base(DeclarativeBase):
     type_annotation_map = {datetime: UtcDateTime}
 
 
-class Bundle(Base):
-    """A bundle that was imported."""
-
-    __tablename__ = 'bundles'
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    file_name: Mapped[str]
-    sha256: Mapped[str] = mapped_column(String(64))
-    # the fingerprint of the key that signed the bundle, if signatures were checked
-    signer: Mapped[str | None]
-    imported_at: Mapped[datetime]
-
-    images: Mapped[list['Image']] = relationship(back_populates='bundle')
-
-
 class Image(Base):
     """An image, and what the repository lists about it."""
 
@@ -109,16 +94,12 @@ class Image(Base):
     # the <component> element of the image, as the catalog of its channel holds it
     component_xml: Mapped[str]
 
-    # the URL at which we found the same zchunk file, and when we last looked for it
+    # the URL at which we found the same zchunk file
     external_url: Mapped[str | None]
-    external_checked_at: Mapped[datetime | None]
 
     added_at: Mapped[datetime]
     # when the image was removed from the index; its files stay published for grace-days
     removed_at: Mapped[datetime | None]
-
-    bundle_ref: Mapped[int | None] = mapped_column(ForeignKey('bundles.id', ondelete='SET NULL'))
-    bundle: Mapped[Bundle | None] = relationship(back_populates='images')
 
     catalog_files: Mapped[list['CatalogFile']] = relationship(
         back_populates='image', cascade='all, delete-orphan', passive_deletes=True

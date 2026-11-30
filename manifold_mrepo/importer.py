@@ -11,19 +11,18 @@ moved to `rejected/`, next to a `.reason` file with the rejection reason.
 """
 
 import os
-import hashlib
 import logging
 from pathlib import Path
 from dataclasses import field, dataclass
 
 from sqlalchemy import select
 
-from manifold_mrepo.db import Image, Bundle, CatalogFile, utcnow
+from manifold_mrepo.db import Image, CatalogFile, utcnow
 from manifold_mrepo.repo import Repository
 from manifold_mrepo.config import MAIN_CHANNEL
 from manifold_mrepo.layout import pool_location, media_location
 from manifold_mrepo.catalog import CatalogError, ComponentInfo, icon_dir, read_component
-from manifold_mrepo.bindings import GLib, Manifold, component_kind_name
+from manifold_mrepo.bindings import GLib, Manifold
 from manifold_mrepo.utils.files import write_file, zstd_compress, move_into_place
 from manifold_mrepo.utils.hashing import FileHashes, hash_file, hash_bytes
 
@@ -88,7 +87,7 @@ class _IncomingImage:
 
     @property
     def kind(self) -> str:
-        return component_kind_name(self.manifest.get_kind())
+        return Manifold.Component.kind_to_string(self.manifest.get_kind())
 
     @property
     def base(self) -> Manifold.BaseInfo | None:
@@ -109,11 +108,6 @@ def find_incoming_bundles(repo: Repository) -> list[Path]:
         for p in repo.config.incoming_dir.iterdir()
         if p.is_file() and p.name.endswith(BUNDLE_SUFFIX) and not p.name.startswith('.')
     )
-
-
-def _sha256_of_file(path: Path) -> str:
-    with open(path, 'rb') as f:
-        return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
 def _read_image(image: Manifold.BundleImage) -> _IncomingImage:
@@ -160,7 +154,7 @@ def _check_bases(session, incoming_images: list[_IncomingImage]) -> None:
             raise MissingBase(
                 '{} builds on the {} {} {}, which is neither in the bundle nor in the repository'.format(
                     incoming.describe(),
-                    component_kind_name(base.get_kind()),
+                    Manifold.Component.kind_to_string(base.get_kind()),
                     base.get_id(),
                     base.get_version(),
                 )
@@ -321,10 +315,9 @@ def _import_bundle(repo: Repository, path: Path, keys: Manifold.TrustedKeys | No
     except GLib.Error as e:
         raise ImportRejected(e.message)
 
-    signer = None
     if keys is not None:
         try:
-            _, signer = bundle.verify_signature(keys)
+            bundle.verify_signature(keys)
         except GLib.Error as e:
             raise ImportRejected(e.message)
 
@@ -334,8 +327,6 @@ def _import_bundle(repo: Repository, path: Path, keys: Manifold.TrustedKeys | No
 
     with repo.db.session() as session:
         _check_bases(session, incoming_images)
-        bundle_row = Bundle(file_name=path.name, sha256=_sha256_of_file(path), signer=signer, imported_at=now)
-        session.add(bundle_row)
 
         for incoming in incoming_images:
             replaced = _check_against_repository(session, incoming)
@@ -347,7 +338,6 @@ def _import_bundle(repo: Repository, path: Path, keys: Manifold.TrustedKeys | No
             if existing is not None:
                 # a removed image is added again, its files are still in the public tree
                 existing.removed_at = None
-                existing.bundle = bundle_row
             else:
                 stored = _store_image(repo, bundle, incoming)
                 session.add(
@@ -367,7 +357,6 @@ def _import_bundle(repo: Repository, path: Path, keys: Manifold.TrustedKeys | No
                         bundle_id=incoming.component.bundle_id,
                         component_xml=incoming.component.element,
                         added_at=now,
-                        bundle=bundle_row,
                         **stored,
                     )
                 )

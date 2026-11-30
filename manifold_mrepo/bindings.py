@@ -55,9 +55,4 @@ except ValueError as e:
 
 from gi.repository import GLib, Manifold, AppStream, AppStreamCompose  # noqa: E402
 
-__all__ = ['GLib', 'AppStream', 'AppStreamCompose', 'Manifold', 'component_kind_name']
-
-
-def component_kind_name(kind: Manifold.ComponentKind) -> str:
-    """Get the name of a component kind, as used in manifests."""
-    return kind.name.lower()
+__all__ = ['GLib', 'AppStream', 'AppStreamCompose', 'Manifold']
