@@ -35,7 +35,8 @@ from manifold_mrepo.layout import pool_location
 
 
 def utcnow() -> datetime:
-    return datetime.now(UTC).replace(microsecond=0)
+    # with microseconds, so a removal right after a publication is still later than it
+    return datetime.now(UTC)
 
 
 class UtcDateTime(TypeDecorator):
@@ -95,7 +96,8 @@ class Image(Base):
     external_url: Mapped[str | None]
 
     added_at: Mapped[datetime]
-    # when the image was removed from the index; its files stay published for grace-days
+    # when the image left the published index, or until the next publication, when it was removed;
+    # its files stay published for grace-days
     removed_at: Mapped[datetime | None]
 
     # what the image builds on: its base, and the base SDK of an SDK

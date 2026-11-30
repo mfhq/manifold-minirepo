@@ -500,6 +500,26 @@ def test_external_images(env, https_dir, caplog):
         assert find_pending_uploads(repo, session) == []
 
 
+def test_grace_starts_at_publication(env):
+    repo = env.repo()
+    env.bundle('core1.manifold', [TestImage('org.example.Core', version='1')])
+    env.bundle('core2.manifold', [TestImage('org.example.Core', version='2')])
+    import_bundles(repo)
+    publish(repo)
+
+    # an image that was removed long before the next publication is still in the index until then
+    assert len(remove_images(repo, 'org.example.Core', '1')) == 1
+    with repo.db.session() as session:
+        state = session.get(PublishState, PUBLISH_STATE_ID)
+        state.date -= timedelta(days=repo.config.grace_days + 2)
+        state.valid_until -= timedelta(days=repo.config.grace_days + 2)
+        for image in session.query(Image).where(Image.removed_at.is_not(None)):
+            image.removed_at -= timedelta(days=repo.config.grace_days + 1)
+    result = publish(repo)
+    assert result.published and result.deleted == []
+    assert len(list((env.public_dir / 'pool').rglob('*.raw.zck'))) == 2
+
+
 def test_public_dir_checks(env):
     from manifold_mrepo.config import ConfigError, load_config
 

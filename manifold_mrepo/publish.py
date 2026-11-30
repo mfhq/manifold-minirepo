@@ -307,6 +307,11 @@ def publish(repo: Repository, *, force: bool = False, recheck_external: bool = F
 
         signer = repo.signer()
         state = session.get(PublishState, PUBLISH_STATE_ID)
+        if state is not None:
+            # the grace period of an image starts when it leaves the published index: the images that
+            # were removed since the last publication were still in it, and leave it with this one
+            for image in session.scalars(select(Image).where(Image.removed_at > state.date)):
+                image.removed_at = now
         serial = max((state.serial if state is not None else 0) + 1, int(now.timestamp()))
         valid_until = now + timedelta(days=config.valid_days)
         shutil.rmtree(staging_dir, ignore_errors=True)
